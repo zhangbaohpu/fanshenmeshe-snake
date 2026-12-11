@@ -363,7 +363,8 @@ function createLockstep() {
     broadcastStart(round) { return api.broadcast('START', round ? { round: Number(round) } : null); },
 
     /**
-     * 两端都要调用；startPercent=0 时仅一端调用不会收到帧。
+     * 建房 startPercent=0：官方语义「只要有一个人调用 startGame 服务端就下帧」。
+     * 所以房主点开始时调一次即可开帧，不必等队友；队友收到 START 也各调一次（幂等）。
      * round 相同则幂等，避免 START 广播 + 本地兜底重复重置帧缓冲。
      */
     startGame(round) {
@@ -472,7 +473,7 @@ function createLockstep() {
 
     getState() {
       return {
-        accessInfo, selfClientId, hostClientId, mySeat,         gameStart,
+        accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };

@@ -202,6 +202,14 @@ const roomFn = sandbox.exports.main;
     '官方准备机制：两端 ready 后房主才能开始');
   ok(/app\.lockstep\.broadcastStart\(round\)/.test(main),
     '房主广播 START（带回合号），两端各自立刻 startGame');
+  // 决定性：startPercent=0 下房主一人 startGame 即下帧。开帧必须排在广播之前，
+  // 且广播 fire-and-forget（不能 await），否则广播卡住=>房主不开帧=>两端都不动。
+  const hostOpenIdx = main.indexOf('startFramesForRound(round);', main.indexOf('async function roomStart'));
+  const hostBcastIdx = main.indexOf('broadcastStart(round)', main.indexOf('async function roomStart'));
+  ok(hostOpenIdx > 0 && hostBcastIdx > 0 && hostOpenIdx < hostBcastIdx,
+    '房主开帧排在 START 广播之前（房主点开始立即动，不被广播阻塞）');
+  ok(/Promise\.resolve\(app\.lockstep\.broadcastStart\(round\)\)\.catch/.test(main),
+    'START 广播 fire-and-forget：广播失败也不影响房主开帧');
   ok(/startFramesForRound\(round\)/.test(main) && /msg !== 'START'/.test(main),
     '收到 START 立即开帧，不 await 云函数往返');
   ok(/requireLockstep/.test(main), '双人入口有帧同步守卫');

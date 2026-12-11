@@ -844,11 +844,14 @@ function applyRoomState(snap) {
   // 状态完全由两端确定性逻辑产生；云端世界账本不再下发，避免引入分叉。
 }
 
-/** 队友收到新回合：只启动一次，避免 watch + 轮询重复重置游戏 */
+/** 队友收到新回合：起局 + 开帧（广播丢失时的轮询兜底，幂等守卫防重复） */
 async function startRemoteCoop(round) {
   if (app.myRole !== 'guest' || !round) return;
   lastRoomRound = round;
   await ensureCoopRound(round, false);
+  // START 广播是 fire-and-forget，可能丢失；轮询兜底必须也能开帧，
+  // 否则队友起了局却没有帧通道。startFramesForRound 有幂等守卫，安全。
+  startFramesForRound(round);
 }
 
 /** 经云函数拉房间状态（不依赖客户端数据库读/watch 权限） */
@@ -915,23 +918,38 @@ async function roomStart() {
   try {
     let round = (lastRoomRound || 0) + 1;
     if (app.cloud && app.roomCode) {
-      const r = await app.cloud.startRoom(app.roomCode, {
-        difficulty: app.difficulty,
-        scoreMul: (CFG.DIFFICULTY[app.difficulty] || {}).scoreMul || 1
-      });
-      if (r && r.ok === false) { toast('开始失败：' + ((r && r.error) || '未知错误')); return; }
-      round = (r && r.round) || round;
-      lastRoomState = Object.assign({}, lastRoomState || {}, {
-        groupKey: r && r.groupKey, members: r && r.members, round
-      });
+      try {
+        const r = await app.cloud.startRoom(app.roomCode, {
+          difficulty: app.difficulty,
+          scoreMul: (CFG.DIFFICULTY[app.difficulty] || {}).scoreMul || 1
+        });
+        if (r && r.ok === false) {
+          console.warn('[main] startRoom 返回失败，用本地回合号继续开局', r.error);
+        } else if (r) {
+          round = r.round || round;
+          lastRoomState = Object.assign({}, lastRoomState || {}, {
+            groupKey: r.groupKey, members: r.members, round
+          });
+        }
+      } catch (e) {
+        // 云端记录失败不影响开局：seed 用本地回合号，两端从广播取同一个值即可。
+        console.warn('[main] startRoom 异常，用本地回合号继续开局', e);
+      }
     }
-    // 房主先本地起局，再广播 START（带回合号，队友据此得到一致 seed）；
-    // 两端收到 START 时都会起局+开帧。broadcastStart 与下方 startFramesForRound
-    // 都会触发本机 startGame，round 相同故幂等守卫只让真正的一次生效。
-    await ensureCoopRound(round, true);
-    await app.lockstep.broadcastStart(round);
-    startFramesForRound(round); // 房主自己也要 startGame，不能只等广播回传
-    console.log('[main] 房主已广播 START round=' + round + ' seat=' + app.mySeat);
+
+    // ===== 决定性修复：房主点开始就立刻开帧 =====
+    // 建房 startPercent=0 —— 官方语义是「只要有一个人调用 startGame 服务端就下帧」。
+    // 所以房主自己调一次 startGame 就够了，不用等队友，更不能被 START 广播挡住。
+    // 旧代码把 startFramesForRound 排在 `await broadcastStart()` 后面：真机上
+    // broadcastInRoom 的 Promise 一旦延迟或 reject，房主这行永远执行不到 =>
+    // 没人 startGame => 服务端不下帧 => 两端都不动。改为先开帧、广播 fire-and-forget。
+    await ensureCoopRound(round, true);   // 仅本地起局（无网络等待）
+    startFramesForRound(round);           // 房主立即 startGame —— 此时服务端马上开始下帧
+    Promise.resolve(app.lockstep.broadcastStart(round)).catch((e) => {
+      // 广播失败只影响队友及时起局（队友还有 600ms 轮询兜底），绝不影响房主开帧。
+      console.warn('[main] START 广播失败（房主已开帧，不受影响）', e);
+    });
+    console.log('[main] 房主已开帧并广播 START round=' + round + ' seat=' + app.mySeat);
     toast('对局开始');
   } catch (e) {
     toast('开始失败：' + (e.errMsg || e.message || ''));

@@ -1,9 +1,10 @@
 /**
  * 开局帧驱动回归（真机 bug：双方都点准备、房主点开始后两端都不动）
  *
- * 根因：官方帧同步要求「两端都各自调用 startGame」服务端才下帧（文档 Q1）。
- * 之前队友端收到 START 后先 await 云函数（拿回合号 + 取词）才 startGame，
- * 延迟大甚至拿不到回合号直接 return，导致只有房主开帧 -> 服务端不下帧 -> 都不动。
+ * 根因：建房 startPercent=0，官方语义是「只要有一个人调用 startGame 服务端就下帧」。
+ * 房主点开始即可自己开帧，不必等队友。之前房主把 startFramesForRound 排在
+ * `await broadcastStart()` 之后，真机广播 Promise 延迟/失败时房主永远不开帧 -> 都不动。
+ * 队友端此前也会先 await 云函数才 startGame，延迟大甚至拿不到回合号直接 return。
  *
  * 修复断言：
  * 1. 房主广播 START 携带 round（payload 整体透传）；

@@ -30,7 +30,7 @@
 - 网络只传**方向输入**（每帧 `{p, a}`）和**房主控制帧**（`{p:0,id,e:'CTRL',c}`），不搬蛇的位置、词池、分数
 - 两端用**相同 seed**（`房间短码#回合`）+ **相同确定性逻辑**推进，状态天然一致
 - 开局按**微信官方 demo 的顺序**：两端各自点「准备」→ 房主看到双方 ready 后点开始 → 广播 `START`（payload 带 `round`，整体透传给对端）→ 两端**立即各自** `startGame()` 收帧
-- **开局帧驱动（两端都不动的根因）**：官方文档明确 `startGame` 返回成功不代表进入帧同步，服务端要**两端都各自调用**才下帧。收到 START 后**不 await 任何云函数**（回合号由广播携带、联网跳过云端取词），确保队友端也立刻 `startGame`。开局后每秒上传心跳帧维持服务端帧节奏（对齐官方 `onGameStart`）；收到帧超缓冲阈值才 `frameStart=true`，之后主循环持续消费帧驱动确定性逻辑
+- **开局帧驱动（房主点开始就要动的根因）**：建房 `startPercent:0`，官方语义是**只要有一个人调用 `startGame` 服务端就下帧**——房主自己调一次即可，不必等队友。房主 `roomStart` 里 `startFramesForRound()`（真正开帧）**排在 START 广播之前**，广播走 fire-and-forget（`Promise.resolve(...).catch`），杜绝真机上 `broadcastInRoom` 延迟/失败时房主开不了帧导致两端都不动。队友收到 START 或轮询兜底（`startRemoteCoop`）也各自开帧，均无云函数往返前置。开局后每秒上传心跳帧维持帧节奏；收到帧超缓冲阈值才 `frameStart=true`，主循环持续消费帧驱动确定性逻辑
 - **准备状态同步**：唯一来源是帧同步房间成员 `memberList.isReady`（官方 `updateReadyStatus` 写入）。`getRoomInfo()` 返回 `{data:{roomInfo}}` 需正确解包；成员按 `role=1 房主 / role=0 队友` 归一为固定顺序，本机 `myReady` 按 `clientId` 判定，避免两端顺序不同导致串位。房间页 600ms 主动回拉 `getRoomInfo()`，不依赖 `onRoomInfoChange` 回调是否及时触发；点准备后延迟 400ms 回拉，防止读到未生效的旧状态
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
