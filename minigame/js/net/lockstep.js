@@ -76,6 +76,9 @@ function createLockstep() {
   let hasSetStart = false;
   let activeRound = 0;      // 当前已 startGame 的回合，避免 START 重复触发
   let logicHandler = null;
+  let heartbeatTimer = null; // 开局后持续上传心跳帧，维持服务端帧节奏（对齐官方 demo onGameStart）
+  let heartbeatCount = 0;
+  let receivedFrames = 0;    // 诊断：累计收到的服务端帧数
 
   let hSyncFrame = null, hRoomInfo = null, hGameStart = null, hGameEnd = null;
   let hBroadcast = null, hDisconnect = null, hLogout = null;
@@ -101,17 +104,20 @@ function createLockstep() {
   function bindServerEvents() {
     hSyncFrame = onSyncFrame.bind(null);
     hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
-    hGameStart = () => { gameStart = true; emit('gameStart'); };
+    hGameStart = () => { gameStart = true; startHeartbeat(); emit('gameStart'); };
     hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
     // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
     hBroadcast = (res) => {
       let msg = '';
+      let round = 0;
       if (typeof res === 'string') msg = res;
       else if (res) {
         msg = res.msg || (res.data && (typeof res.data === 'string' ? res.data : res.data.msg)) || '';
+        const src = (res.round !== undefined) ? res : (res.data || {});
+        round = Number(src.round) || 0;
       }
-      emit('broadcast', { msg, raw: res });
+      emit('broadcast', { msg, round, raw: res });
     };
     hLogout = () => { isLogout = true; };
     hDisconnect = (res) => {
@@ -131,9 +137,30 @@ function createLockstep() {
     } catch (e) { console.warn('[lockstep] bind events failed', e); }
   }
 
+  /**
+   * 开局后持续上传心跳帧。对齐官方 demo：onGameStart 后用 setInterval 每秒 uploadFrame，
+   * 让服务端帧循环保持活跃；心跳帧没有方向码(a)，业务 onFrame 会安全忽略，不影响确定性。
+   */
+  function startHeartbeat() {
+    if (heartbeatTimer) return;
+    heartbeatTimer = setInterval(() => {
+      if (!gameStart) { stopHeartbeat(); return; }
+      try {
+        server.uploadFrame({
+          actionList: [JSON.stringify({ e: 'HB', id: selfClientId, c: ++heartbeatCount })]
+        });
+      } catch (e) { /* 心跳失败不影响逻辑，下一拍重试 */ }
+    }, 1000);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  }
+
   function onSyncFrame(res) {
     if (!res) return;
     svrFrameIndex = res.frameId || 0;
+    receivedFrames++;
     frames.push(res);
     if (frames.length > frameJitter) frameStart = true;
     if (!hasSetStart) {
@@ -322,16 +349,18 @@ function createLockstep() {
     },
 
     /**
-     * 房间广播：只传 msg（与官方 demo 完全一致）。
-     * 不要在 payload 里塞 round/groupKey 等自定义字段——平台不保证透传，
-     * 上一版正是依赖这些字段做握手，导致队友收不到回合、双方都不动。
+     * 房间广播：payload 对象会整体透传给对端 onBroadcast 回调（官方 demo 正是靠
+     * res.msg 判断 START，证明整个对象可达）。带少量确定性参数（round 等）可省去
+     * 队友一次云函数往返。注意：只作为 seed 的快捷通道，不做握手状态机——
+     * 真正开帧仍靠「两端各自 startGame」，不依赖对方是否收到参数。
      */
-    broadcast(msg) {
+    broadcast(msg, extra) {
       if (!inited) return Promise.resolve(null);
-      return Promise.resolve(server.broadcastInRoom({ msg: String(msg || '') }));
+      const payload = Object.assign({ msg: String(msg || '') }, extra || {});
+      return Promise.resolve(server.broadcastInRoom(payload));
     },
 
-    broadcastStart() { return api.broadcast('START'); },
+    broadcastStart(round) { return api.broadcast('START', round ? { round: Number(round) } : null); },
 
     /**
      * 两端都要调用；startPercent=0 时仅一端调用不会收到帧。
@@ -347,13 +376,21 @@ function createLockstep() {
       frames.length = 0;
       currFrameIndex = 0;
       hasSetStart = false;
+      receivedFrames = 0;
       // 服务端 startGame 失败必须回滚本地标志，否则后续 uploadInput/重置
       // 会被误判为"帧同步未连接"，且幂等守卫不再重试。
-      return Promise.resolve(server.startGame()).catch((e) => {
+      return Promise.resolve(server.startGame()).then((res) => {
+        startHeartbeat(); // 本地确认已发起，立即开始心跳（onGameStart 事件到达时会幂等复用）
+        console.log('[lockstep] startGame ok round=' + r + ' seat=' + mySeat + ' res=' +
+          (res && res.errCode !== undefined ? 'errCode=' + res.errCode : 'ok'));
+        return res;
+      }).catch((e) => {
         gameStart = false;
         frameStart = false;
         activeRound = 0;
+        stopHeartbeat();
         emit('startFail', e);
+        console.warn('[lockstep] startGame fail', e);
         throw e;
       });
     },
@@ -388,6 +425,7 @@ function createLockstep() {
       gameStart = false;
       frameStart = false;
       activeRound = 0;
+      stopHeartbeat();
       if (!inited) return Promise.resolve(null);
       return Promise.resolve(server.endGame()).catch(() => null);
     },
@@ -434,8 +472,8 @@ function createLockstep() {
 
     getState() {
       return {
-        accessInfo, selfClientId, hostClientId, mySeat, gameStart,
-        frameStart, svrFrameIndex, currFrameIndex, activeRound,
+        accessInfo, selfClientId, hostClientId, mySeat,         gameStart,
+        frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
@@ -449,6 +487,9 @@ function createLockstep() {
       roomInfo = null;
       gameStart = false;
       frameStart = false;
+      stopHeartbeat();
+      heartbeatCount = 0;
+      receivedFrames = 0;
       reconnecting = false;
       isDisconnect = false;
       isLogout = false;

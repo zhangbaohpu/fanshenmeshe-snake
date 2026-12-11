@@ -188,8 +188,10 @@ const roomFn = sandbox.exports.main;
   ok(/onSyncFrame/.test(lockstepSrc) && /uploadFrame/.test(lockstepSrc), '收帧与上传输入');
   ok(/uploadControl\(code\)/.test(lockstepSrc) && /mySeat !== 0/.test(lockstepSrc),
      '控制帧发送端限制房主 seat 0');
-  ok(/broadcast\(msg\)/.test(lockstepSrc) && /broadcastInRoom\(\{ msg: String\(msg/.test(lockstepSrc),
-     '广播只传 msg（官方用法），不依赖自定义字段透传');
+  ok(/broadcast\(msg, extra\)/.test(lockstepSrc) && /Object\.assign\(\{ msg: String\(msg/.test(lockstepSrc),
+     '广播 payload 整体透传，msg 之外可带 round 作为 seed 快捷通道');
+  ok(/startHeartbeat\(\)/.test(lockstepSrc) && /setInterval\(\(\) =>/.test(lockstepSrc),
+     '开局后持续上传心跳帧维持服务端帧节奏（对齐官方 onGameStart）');
   ok(/isAllReady\(\)/.test(lockstepSrc) && /getMembers\(\)/.test(lockstepSrc),
      'lockstep 从官方 memberList 读取双方准备状态');
   ok(/reconnect/.test(lockstepSrc) && /onDisconnect/.test(lockstepSrc), '支持断线重连补帧');
@@ -198,8 +200,10 @@ const roomFn = sandbox.exports.main;
   ok(/app\.lockstep\.update\(\)/.test(main), '主循环由帧同步驱动');
   ok(/function toggleReady/.test(main) && /isAllReady\(\)/.test(main),
     '官方准备机制：两端 ready 后房主才能开始');
-  ok(/app\.lockstep\.broadcast\('START'\)/.test(main),
-    '房主只广播 START（不塞自定义字段），两端各自 startGame');
+  ok(/app\.lockstep\.broadcastStart\(round\)/.test(main),
+    '房主广播 START（带回合号），两端各自立刻 startGame');
+  ok(/startFramesForRound\(round\)/.test(main) && /msg !== 'START'/.test(main),
+    '收到 START 立即开帧，不 await 云函数往返');
   ok(/requireLockstep/.test(main), '双人入口有帧同步守卫');
   ok(/uploadControl\(Lockstep\.CTRL\.RESET\)/.test(main) && /uploadControl\(code\)/.test(main),
     '房主暂停/继续/重置走控制帧，两端同帧生效');

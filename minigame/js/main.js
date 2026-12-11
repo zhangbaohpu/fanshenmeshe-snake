@@ -209,14 +209,27 @@ async function onLockBroadcast(res) {
   const msg = res && res.msg;
   if (!msg || !app.lockstep || msg !== 'START') return;
 
-  let round = (app.myRole === 'host' && lastRoomRound > 0) ? lastRoomRound : await fetchRoomRound();
-  if (!round) round = lastRoomRound || 0;
-  if (!round) { toast('未取得回合号，请房主重新开始'); return; }
+  // 关键（对齐官方 demo onBroadcast -> startGame）：收到 START 必须【立刻】调用 startGame，
+  // 不能 await 任何云函数往返。官方服务端要两端都各自 startGame 才下帧；
+  // 之前队友端先 await fetchRoomRound + await startCoop(内部又要云端取词) 才开帧，
+  // 延迟数百毫秒甚至因拿不到回合号直接 return，导致只有房主开了帧 -> 服务端不下帧 -> 两端都不动。
+  // 回合号由房主随 START 广播带出（payload 整体透传），队友无需往返即可拿到一致的 seed。
 
-  // 两端都用同一回合起局（各自 seat 不同但逻辑确定），然后都开帧
+  // 1) 回合号优先用广播携带的值，其次本地已知值，最后兜底 1；绝不因拿不到而 return。
+  const broadcastRound = Number(res && res.round) || 0;
+  const round = broadcastRound || (lastRoomRound > 0 ? lastRoomRound : 1);
+  lastRoomRound = round;
+
+  // 2) 先确保逻辑处理器已注册（startCoop 不再 await 云端取词），随即开帧。
   await ensureCoopRound(round, app.myRole === 'host');
   startFramesForRound(round);
-  console.log('[main] START 收到，两端起局 seat=' + app.mySeat + ' round=' + round);
+  console.log('[main] START 收到并开帧 seat=' + app.mySeat + ' round=' + round +
+    ' fromBroadcast=' + !!broadcastRound);
+
+  // 3) 房主分回合写云端是对的，队友的 round 来自广播已足够；仅无广播回合号时才异步校正。
+  if (app.myRole !== 'host' && !broadcastRound) {
+    fetchRoomRound().catch(() => {});
+  }
 }
 
 /** 直接从云函数读回合号，不经过 pollRoom 的 busy 守卫（START 到来时必须拿到） */
@@ -622,7 +635,9 @@ async function loadWordBank() {
 async function startMode(id, config) {
   const plugin = Registry.get(id);
   if (!plugin) { toast('玩法未加载: ' + id); return; }
-  await loadWordBank();
+  // 联网双人用固定种子洗本地词库（coopOnline 内部 mulberry32(seed)），
+  // 不能等云端取词：一是拖慢队友 startGame 导致服务端不下帧，二是动态词池破坏两端一致性。
+  if (id !== COOP_MODE_ID) await loadWordBank();
   app.plugin = plugin;
   bus.emit('__reset'); // 通知系统清状态
   Particles.clear();
@@ -910,10 +925,13 @@ async function roomStart() {
         groupKey: r && r.groupKey, members: r && r.members, round
       });
     }
-    // 房主先本地起局，再广播 START；两端收到 START 时都会起局+开帧
+    // 房主先本地起局，再广播 START（带回合号，队友据此得到一致 seed）；
+    // 两端收到 START 时都会起局+开帧。broadcastStart 与下方 startFramesForRound
+    // 都会触发本机 startGame，round 相同故幂等守卫只让真正的一次生效。
     await ensureCoopRound(round, true);
-    await app.lockstep.broadcast('START');
+    await app.lockstep.broadcastStart(round);
     startFramesForRound(round); // 房主自己也要 startGame，不能只等广播回传
+    console.log('[main] 房主已广播 START round=' + round + ' seat=' + app.mySeat);
     toast('对局开始');
   } catch (e) {
     toast('开始失败：' + (e.errMsg || e.message || ''));
