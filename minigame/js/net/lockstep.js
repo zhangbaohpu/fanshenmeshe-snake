@@ -80,6 +80,9 @@ function createLockstep() {
   let heartbeatCount = 0;
   let receivedFrames = 0;    // 诊断：累计收到的服务端帧数
   let lockStepError = '';    // 诊断：SDK 内部帧同步错误（onLockStepError / 生命周期异常）
+  let serverStarted = false; // 诊断：onGameStart 真正到达（服务端已开局下帧），区别于本地调用过 startGame
+  let startErrCode = 0;      // 诊断：startGame 返回的业务码（0=成功，如 4014=状态异常）
+  let startCallCount = 0;    // 诊断：startGame 实际调用次数（幂等守卫是否挡住重试）
 
   /**
    * 房间生命周期串行队列（关键修复）。
@@ -122,7 +125,9 @@ function createLockstep() {
   function bindServerEvents() {
     hSyncFrame = onSyncFrame.bind(null);
     hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
-    hGameStart = () => { gameStart = true; startHeartbeat(); emit('gameStart'); };
+    // 只有 onGameStart 真正到达，才证明服务端已开局并开始下帧；
+    // startGame() 返回成功只是「本地发起」，两者必须区分，否则 recv:0 时诊断会误报 start:1 假象。
+    hGameStart = () => { gameStart = true; serverStarted = true; startHeartbeat(); emit('gameStart'); };
     hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
     // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
@@ -409,6 +414,7 @@ function createLockstep() {
       if (r && activeRound === r && gameStart) return Promise.resolve(null);
       activeRound = r;
       gameStart = true;
+      serverStarted = false; // 新回合等待 onGameStart 到达才置真
       frameStart = false;
       frames.length = 0;
       currFrameIndex = 0;
@@ -418,7 +424,23 @@ function createLockstep() {
       // 会被误判为"帧同步未连接"，且幂等守卫不再重试。
       // 进串行队列：一般不会与房间生命周期并发，但保证 startGame 不会插在
       // 上一次 endGame/leaveRoom 中间（真机快速点「开始」时可能发生）。
+      startCallCount++;
       return sdkChain(() => Promise.resolve(server.startGame())).then((res) => {
+        // server.startGame() 可能以 errCode 形式返回业务失败（如 4014：房间状态异常）。
+        // 旧代码不检查 errCode，导致本地 gameStart=true、开始心跳，但服务端根本没下帧，
+        // 诊断显示 start:1 假象而 recv:0 —— 正是本次「房主画面不动」的误导源头。
+        const ec = res && res.errCode !== undefined ? Number(res.errCode) : 0;
+        if (ec !== 0) {
+          startErrCode = ec;
+          gameStart = false;
+          frameStart = false;
+          activeRound = 0;
+          stopHeartbeat();
+          emit('startFail', 'errCode=' + ec);
+          console.warn('[lockstep] startGame errCode=' + ec + ' round=' + r + ' seat=' + mySeat);
+          return res;
+        }
+        startErrCode = 0;
         startHeartbeat(); // 本地确认已发起，立即开始心跳（onGameStart 事件到达时会幂等复用）
         console.log('[lockstep] startGame ok round=' + r + ' seat=' + mySeat + ' res=' +
           (res && res.errCode !== undefined ? 'errCode=' + res.errCode : 'ok'));
@@ -537,7 +559,7 @@ function createLockstep() {
       return {
         accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
-        lockStepError,
+        lockStepError, serverStarted, startErrCode, startCallCount,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
@@ -554,6 +576,9 @@ function createLockstep() {
       stopHeartbeat();
       heartbeatCount = 0;
       receivedFrames = 0;
+      serverStarted = false;
+      startErrCode = 0;
+      startCallCount = 0;
       reconnecting = false;
       isDisconnect = false;
       isLogout = false;

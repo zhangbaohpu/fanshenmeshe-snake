@@ -129,23 +129,31 @@ function renderNetDiag(app, W, padY) {
   const ls = app.lockstep && typeof app.lockstep.getState === 'function' ? app.lockstep.getState() : null;
   const step = app.state && typeof app.state.stepCount === 'number' ? app.state.stepCount : 0;
   const running = app.state && app.state.started && !app.state.paused && !app.state.over;
-  const gs = ls ? (ls.gameStart ? '1' : '0') : '-';
+  const call = ls ? (ls.gameStart ? '1' : '0') : '-';        // 本地是否调用过 startGame
+  const srv = ls ? (ls.serverStarted ? '1' : '0') : '-';     // onGameStart 是否真正到达（服务端已开局）
   const fs = ls ? (ls.frameStart ? '1' : '0') : '-';
   const rf = ls ? ls.receivedFrames : '-';
   const mc = ls ? ls.memberCount : '-';
   const rdy = app.allReady ? '1' : '0';
-  const line = 'NET  ready:' + rdy + '  start:' + gs + '  frame:' + fs +
-    '  recv:' + rf + '  step:' + step + '  mem:' + mc;
-  D.mono(line, W / 2, padY + 178, { size: 8, color: C.muted, align: 'center' });
+  const errc = ls ? (ls.startErrCode || 0) : 0;
+  const calls = ls ? (ls.startCallCount || 0) : '-';
+  // start=本地调用 / srv=服务端确认开局 / err=startGame业务码。
+  // 三者组合能精确定位：start1 srv0 err4014=服务端拒绝开局；
+  // start1 srv1 recv0=服务端开了局但本机收不到帧（UDP 通道）；recv>0 step0=帧到了逻辑没走。
+  const line1 = 'NET rdy:' + rdy + ' call:' + call + ' srv:' + srv +
+    ' err:' + errc + ' calls:' + calls;
+  const line2 = '    frame:' + fs + ' recv:' + rf + ' step:' + step + ' mem:' + mc;
+  D.mono(line1, W / 2, padY + 176, { size: 8, color: C.muted, align: 'center' });
+  D.mono(line2, W / 2, padY + 188, { size: 8, color: C.muted, align: 'center' });
   const sdkErr = (ls && ls.lockStepError) || '';
   if (sdkErr) {
     // SDK 内部错误（如 stopLockStep:fail）直接画出来：这是「一端不动 + 重建报错」
     // 的直接证据，真机截图即可确认，不再靠猜。
-    D.mono('SDK ERR: ' + sdkErr.slice(0, 34), W / 2, padY + 190,
+    D.mono('SDK ERR: ' + sdkErr.slice(0, 34), W / 2, padY + 200,
       { size: 8, color: C.magenta, align: 'center' });
   }
   D.mono(running ? '● 对局推进中' : '○ 对局未推进（若长时间不动请把本行截图发给开发者）',
-    W / 2, padY + (sdkErr ? 202 : 190), { size: 8, color: running ? C.green : C.amber, align: 'center' });
+    W / 2, padY + (sdkErr ? 212 : 200), { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
 function dpadBtn(id, label, x, y, s, dx, dy, accent) {

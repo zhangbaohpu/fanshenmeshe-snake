@@ -147,6 +147,29 @@ async function main() {
   await pC;
   ok(ls2.getState().lockStepError === '', '新房间建立后清掉旧 SDK 错误');
 
+  console.log('[3] startGame errCode 非 0 时回滚本地标志，不制造 start:1 假象');
+  const log3 = { calls: [] };
+  const server3 = makeServer(log3);
+  // 覆盖 startGame 返回 4014（房间状态异常）
+  server3.startGame = () => { log3.calls.push('startGame'); return Promise.resolve({ errCode: 4014 }); };
+  // 提供 onGameStart 触发器以便验证 serverStarted
+  server3._fireStart && (server3._fireStart = server3._fireStart);
+  const ls3 = makeClient(server3);
+  let startFailMsg = '';
+  ls3.on('startFail', (m) => { startFailMsg = m; });
+  await ls3.init();
+  const pC3 = ls3.createRoom(); // 先发起，不 await
+  await Promise.resolve(); await Promise.resolve();
+  server3.gates.createRoom.resolve();
+  await pC3;
+  await ls3.startGame(1);
+  const st3 = ls3.getState();
+  ok(st3.gameStart === false, 'startGame 返回 4014 后 gameStart 回滚为 false');
+  ok(st3.startErrCode === 4014, 'startErrCode 记录 4014');
+  ok(st3.serverStarted === false, 'serverStarted 未到达保持 false');
+  ok(/4014/.test(startFailMsg), 'startFail 事件携带错误码');
+  ok(st3.startCallCount === 1, 'startCallCount 记录调用次数');
+
   console.log('\n全部通过：' + pass + ' 项断言');
 }
 

@@ -159,7 +159,12 @@ async function initLockstep() {
   ls.on('reconnecting', () => toast('正在重连对局…'));
   ls.on('reconnected', () => toast('已重新连接'));
   ls.on('reconnectFail', () => toast('重连失败，请检查网络'));
-  ls.on('startFail', () => toast('帧同步启动失败：请确认两端已准备且已开通游戏服务能力'));
+  ls.on('startFail', (info) => {
+    // 带上 SDK 返回的业务码（如 4014 房间状态异常），真机可直接看到卡在哪。
+    const code = (typeof info === 'string' && info.indexOf('errCode=') >= 0)
+      ? info.slice(info.indexOf('errCode=')) : '';
+    toast('帧同步启动失败' + (code ? ' ' + code : '') + '：请双方重新准备后再开始');
+  });
   // SDK 内部帧同步错误（如 stopLockStep:fail）：这类错误一旦出现，底层 UDP 通道
   // 往往已脏，必须让用户知道，而不是静默进入「一端不动」的死局。
   ls.on('lockStepError', (msg) => {
