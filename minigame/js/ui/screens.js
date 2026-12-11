@@ -264,21 +264,26 @@ function renderRoom(app) {
 
   const hostMe = app.myRole === 'host';
   const rp = app.roomProfiles || {};
-  memberRow(20, 306, hostMe ? '我（房主）' : '房主', '青色 · P1', C.cyan, true, rp.host);
+  const mr = app.memberReady || [false, false];
+  memberRow(20, 306, hostMe ? '我（房主）' : '房主', '青色 · P1', C.cyan, true, rp.host, mr[0]);
   if (app.peerId) {
-    memberRow(20, 360, hostMe ? '队友' : '我（队友）', '品红 · P2', C.magenta, true, rp.guest);
+    memberRow(20, 360, hostMe ? '队友' : '我（队友）', '品红 · P2', C.magenta, true, rp.guest, mr[1]);
   } else {
-    memberRow(20, 360, '等待队友接入', '品红 · P2', C.muted, false, null);
+    memberRow(20, 360, '等待队友接入', '品红 · P2', C.muted, false, null, false);
   }
 
-  if (!app.peerId) {
-    pulseLabel('等待队友接入···', D.LOGICAL_W / 2, 448, C.amber);
-  } else if (hostMe) {
-    D.button('roomStart', '开始游戏  →', 20, 446, 350, 48, { primary: true, size: 15 });
+  // 官方准备机制：双方各自点「准备」，都准备后房主才能开始
+  D.button('roomReady', app.myReady ? '已准备 ✓' : '准 备', 20, 424, 168, 40,
+    { primary: !app.myReady, size: 12 });
+  if (hostMe) {
+    D.button('roomStart', app.allReady ? '开始游戏  →' : '等待双方准备', 202, 424, 168, 40,
+      { primary: app.allReady, size: 12 });
   } else {
-    pulseLabel('等待房主开始游戏···', D.LOGICAL_W / 2, 452, C.amber);
+    D.panel(202, 424, 168, 40, { fill: 'rgba(13,20,36,.7)', stroke: 'rgba(148,163,184,.2)', highlight: false });
+    D.mono(app.allReady ? '双方已准备' : '等待双方准备', 286, 444,
+      { size: 10, color: app.allReady ? C.lime : C.muted, align: 'center', baseline: 'middle' });
   }
-  D.mono('房主独占：开始 / 暂停 / 重置 · 双方均可退出房间', D.LOGICAL_W / 2, 476,
+  D.mono('双方准备后房主开始 · 房主独占暂停/重置 · 双方均可退出房间', D.LOGICAL_W / 2, 476,
     { size: 9, color: C.muted, align: 'center' });
   // 状态刷新：即便 watch 权限异常，也能手动触发云函数轮询
   D.button('roomRefresh', '刷新连接状态', 20, 500, 350, 32, { size: 10, radius: 4 });
@@ -288,7 +293,7 @@ function renderRoom(app) {
     20, 540, { size: 9, color: 'rgba(124,138,165,.7)' });
 }
 
-function memberRow(x, y, who, role, color, filled, profile) {
+function memberRow(x, y, who, role, color, filled, profile, ready) {
   D.panel(x, y, 350, 46, { fill: 'rgba(9,14,26,.9)', stroke: 'rgba(148,163,184,.16)', highlight: false });
   const p = profile || {};
   const hasName = !!(p.nickName && String(p.nickName).trim());
@@ -307,6 +312,8 @@ function memberRow(x, y, who, role, color, filled, profile) {
     D.mono(who, x + 58, y + 33, { size: 8, color: C.muted, baseline: 'middle' });
   }
   D.mono(role, x + 336, y + 23, { size: 10, color, align: 'right', baseline: 'middle' });
+  D.mono(ready ? '已准备' : '未准备', x + 336, y + 37,
+    { size: 8, color: ready ? C.lime : C.muted, align: 'right', baseline: 'middle' });
 }
 
 // 呼吸式提示文字

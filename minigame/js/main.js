@@ -33,6 +33,9 @@ const app = {
   myRole: null,
   mySeat: 0,
   hostClientId: 0,
+  myReady: false,       // 本机是否已准备（官方 ready 状态）
+  allReady: false,      // 房间内两端是否都已准备
+  memberReady: [false, false], // 官方 memberList 顺序：房主 / 队友
   peerId: null,
   roomCode: null,
   roomInput: '',
@@ -73,8 +76,6 @@ let lastRoomRound = null;
 let lastRoomState = null;
 let initializedRound = 0;   // 已本地初始化到哪一回合（防 watch/轮询重复重置）
 let activeFrameRound = 0;   // 已 startGame 的回合（START 广播幂等）
-let pendingStartRound = 0;  // 房主正在等队友 READY 的回合
-let readyWaitTimer = null;
 
 // ---------- 启动 ----------
 let started = false;
@@ -158,6 +159,7 @@ async function initLockstep() {
   ls.on('reconnecting', () => toast('正在重连对局…'));
   ls.on('reconnected', () => toast('已重新连接'));
   ls.on('reconnectFail', () => toast('重连失败，请检查网络'));
+  ls.on('startFail', () => toast('帧同步启动失败：请确认两端已准备且已开通游戏服务能力'));
   try {
     await ls.login();
     app.lockstepReady = true;
@@ -185,51 +187,52 @@ function onLockRoomInfo(info) {
     app.myRole = seat === 0 ? 'host' : 'guest';
     app.hostClientId = app.lockstep.getHostClientId();
     app.peerId = list.length >= 2 ? 'peer' : null;
+    // 官方成员列表带 isReady：房主据此判断能否开始
+    const members = app.lockstep.getMembers();
+    app.allReady = app.lockstep.isAllReady();
+    app.memberReady = [!!(members[0] && members[0].isReady), !!(members[1] && members[1].isReady)];
+    const me = members.find((m) => m.clientId === app.lockstep.getState().selfClientId);
+    if (me) app.myReady = me.isReady;
+    console.log('[main] 房间成员/准备状态', JSON.stringify(members));
   }
 }
 
 /**
- * 开局握手（解决"队友蛇不动/不同步"的根因）：
- * 房主 cloud.startRoom 拿到 round -> 本地起局 -> PREPARE(round)
- * 队友收到 PREPARE 后用自己的 seat 起局 -> READY(round)
- * 房主收到 READY 才广播 START -> 两端在同一回合调用 startGame 收帧。
+ * 官方开局模式：双方准备 -> 房主广播 START（只带 msg）-> 两端各自 startGame。
+ *
+ * 注意：不要再往广播 payload 里塞 round/groupKey 等字段。官方 demo 的
+ * onBroadcast 完全忽略 payload，平台也不保证自定义字段透传；上一版自定义
+ * PREPARE/READY 握手因此卡住，房主开始后双方都不动。
+ * 回合号一律从云函数 getRoom 取（房主 startRoom 已写入）。
  */
 async function onLockBroadcast(res) {
-  const msg = res && (res.msg || (res.data && res.data.msg));
-  if (!msg || !app.lockstep) return;
-  const round = Number(res.round) || 0;
+  const msg = res && res.msg;
+  if (!msg || !app.lockstep || msg !== 'START') return;
 
-  if (msg === 'PREPARE') {
-    // 只有队友需要按房主给的回合/组信息起局；房主忽略自己的广播
-    if (app.myRole !== 'guest' || !round) return;
-    lastRoomRound = round;
-    lastRoomState = Object.assign({}, lastRoomState || {}, {
-      round,
-      groupKey: res.groupKey || (lastRoomState && lastRoomState.groupKey),
-      members: Array.isArray(res.members) ? res.members : (lastRoomState && lastRoomState.members)
-    });
-    if (res.difficulty && CFG.DIFFICULTY[res.difficulty]) app.difficulty = res.difficulty;
-    await ensureCoopRound(round, false);
-    app.lockstep.broadcast({ msg: 'READY', round });
-    return;
-  }
+  let round = (app.myRole === 'host' && lastRoomRound > 0) ? lastRoomRound : await fetchRoomRound();
+  if (!round) round = lastRoomRound || 0;
+  if (!round) { toast('未取得回合号，请房主重新开始'); return; }
 
-  if (msg === 'READY') {
-    // 队友就绪后房主才放 START，杜绝"房主已在跑、队友还没 plugin"的分叉。
-    // 迟到的 READY 也接受：只要回合比当前已启动的大且房主已初始化。
-    if (app.myRole !== 'host' || !round || round !== initializedRound || round <= activeFrameRound) return;
-    if (pendingStartRound && round !== pendingStartRound) return;
-    if (readyWaitTimer) { clearTimeout(readyWaitTimer); readyWaitTimer = null; }
-    pendingStartRound = 0;
-    await app.lockstep.broadcast({ msg: 'START', round });
-    startFramesForRound(round);
-    toast('对局开始');
-    return;
-  }
+  // 两端都用同一回合起局（各自 seat 不同但逻辑确定），然后都开帧
+  await ensureCoopRound(round, app.myRole === 'host');
+  startFramesForRound(round);
+  console.log('[main] START 收到，两端起局 seat=' + app.mySeat + ' round=' + round);
+}
 
-  if (msg === 'START') {
-    startFramesForRound(round || pendingStartRound || lastRoomRound || 0);
+/** 直接从云函数读回合号，不经过 pollRoom 的 busy 守卫（START 到来时必须拿到） */
+async function fetchRoomRound() {
+  if (!app.cloud || !app.roomCode) return 0;
+  try {
+    const res = await app.cloud.getRoom(app.roomCode);
+    if (res && res.ok) {
+      lastRoomState = res;
+      const r = Number(res.round) || 0;
+      if (r) { lastRoomRound = r; return r; }
+    }
+  } catch (e) {
+    console.warn('[main] START 后读取回合号失败', e);
   }
+  return 0;
 }
 
 /** 两端在同一回合才打开帧通道；同回合重复 START 幂等 */
@@ -237,7 +240,11 @@ function startFramesForRound(round) {
   if (!app.lockstep || !round) return;
   if (activeFrameRound === round && app.lockstep.getState().gameStart) return;
   activeFrameRound = round;
-  app.lockstep.startGame(round);
+  app.lockstep.startGame(round).catch((e) => {
+    console.warn('[main] startGame 失败', e);
+    activeFrameRound = 0;
+    toast('帧同步启动失败，请双方重新准备后再开始');
+  });
   console.log('[main] startGame round=' + round + ' seat=' + app.mySeat);
 }
 
@@ -385,8 +392,6 @@ function bindEvents() {
     // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
     if (app.netMode && app.lockstep) {
       app.lockstep.endGame(); // 结束帧同步对局（幂等）
-      if (readyWaitTimer) { clearTimeout(readyWaitTimer); readyWaitTimer = null; }
-      pendingStartRound = 0;
     }
     persistGameOver(p.record);
   });
@@ -540,6 +545,8 @@ function handleTap(tx, ty) {
       leaveRoom(); switchScreen('lobby'); break;
     case 'roomRefresh':
       pollRoom(app.roomCode); toast('已刷新连接状态'); break;
+    case 'roomReady':
+      toggleReady(); break;
     case 'roomStart':
       roomStart(); break;
 
@@ -634,12 +641,14 @@ function restart() {
     // 结算页的「再来一局」= 新回合（round + 1），走云端分配 + 开局握手
     if (over || app.screen === 'result' || app.screen === 'roundCloud') return roomStart();
     // 对局中的「重置」= 同一回合回到起点，控制帧让两端同帧复位
-    if (app.lockstep && app.lockstep.uploadControl(Lockstep.CTRL.RESET)) {
+    const st = app.lockstep && app.lockstep.getState();
+    if (st && st.gameStart && app.lockstep.uploadControl(Lockstep.CTRL.RESET)) {
       toast('本局已重置');
       return;
     }
-    toast('帧同步未连接，无法重置');
-    return;
+    // 帧通道还没建立（例如上一局 START 失败）：不要卡死，直接重新开一局
+    toast('帧同步未连接，正在重新开局');
+    return roomStart();
   }
   return startMode('solo', { difficulty: app.difficulty });
 }
@@ -651,8 +660,9 @@ function togglePause() {
     if (app.myRole !== 'host') { toast('只有房主可以暂停/继续'); return; }
     const next = !app.plugin.isPaused();
     const code = next ? Lockstep.CTRL.PAUSE : Lockstep.CTRL.RESUME;
-    if (app.lockstep && app.lockstep.uploadControl(code)) return;
-    toast('帧同步未连接，无法暂停');
+    const st = app.lockstep && app.lockstep.getState();
+    if (st && st.gameStart && app.lockstep.uploadControl(code)) return;
+    toast('对局尚未开始，请双方准备后由房主重新开始');
     return;
   }
   app.plugin.setPaused(!app.plugin.isPaused());
@@ -660,6 +670,18 @@ function togglePause() {
 }
 
 // ---------- 联网房间（云开发） ----------
+/** 官方准备机制：两端都 ready 后，房主才能开始（对应官方 demo room.js） */
+function toggleReady() {
+  if (!app.netMode || !app.lockstep || !requireLockstep()) return;
+  app.myReady = !app.myReady;
+  app.lockstep.ready(app.myReady).then(() => {
+    app.lockstep.getRoomInfo(); // 立即回拉，更新双方准备状态
+  }).catch(() => {
+    app.myReady = !app.myReady; // 失败回滚
+    toast('准备状态同步失败，请重试');
+  });
+}
+
 function genRoomCode() {
   let s = '';
   for (let i = 0; i < CFG.ROOM.codeLength; i++) {
@@ -683,7 +705,9 @@ async function createRoom() {
   lastRoomState = null;
   initializedRound = 0;
   activeFrameRound = 0;
-  pendingStartRound = 0;
+  app.myReady = false;
+  app.allReady = false;
+  app.memberReady = [false, false];
   app.mySeat = 0;
   app.hostClientId = 0;
   if (!requireLockstep()) return;
@@ -693,10 +717,11 @@ async function createRoom() {
     const lr = await app.lockstep.createRoom();
     app.mySeat = 0;
     app.hostClientId = lr.clientId || app.lockstep.getHostClientId();
-    app.lockstep.ready(true).catch(() => {}); // 与官方 demo 一致：两端 ready 后再开局
+    // 不自动 ready：双方需各自点「准备」，与官方 demo 一致
     const lock = { accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0 };
     const res = await app.cloud.createRoom(undefined, myDisplayProfile() || {}, lock);
     app.roomCode = res && res.code ? res.code : genRoomCode();
+    app.lockstep.getRoomInfo(); // 拉取帧同步房间成员，初始化准备状态显示
     app.roomProfiles.host = (res && res.hostProfile) || myDisplayProfile() || {};
     // 难度统一用房主云端记录（队友 join 时会拿到一致值）
     app.difficulty = (res && res.difficulty) || app.difficulty;
@@ -750,13 +775,15 @@ async function joinRoom() {
     await app.lockstep.getRoomInfo(); // 拉取成员，判定 seat / 房主 clientId
     app.mySeat = app.lockstep.resolveSeat();
     app.hostClientId = app.lockstep.getHostClientId();
-    app.lockstep.ready(true).catch(() => {});
+    // 不自动 ready：队友进房后自己点「准备」
     // 从 0 开始：若加入的是已开局房间，状态轮询会立刻拉起当前回合
     lastRoomRound = 0;
     lastRoomState = null;
     initializedRound = 0;
     activeFrameRound = 0;
-    pendingStartRound = 0;
+    app.myReady = false;
+    app.allReady = false;
+    app.memberReady = [false, false];
     switchScreen('room');
     watchRoom(code);
     syncMyRoomProfile();
@@ -840,18 +867,22 @@ function watchRoom(code) {
 }
 
 async function roomStart() {
-  // 帧同步确定性开局：回合数由云端统一分配（保证 seed = 短码#回合 两端一致），
-  // 之后词池/蛇/吃词/计分全由两端本地确定性逻辑产生，不再搬云函数快照。
+  // 官方开局顺序：两端 ready -> 房主 cloud 分回合 -> 本地起局 -> 广播 START
+  // -> 两端收到 START 后各自 startGame（只传 msg，不塞自定义字段）。
   if (app.myRole !== 'host') { toast('只有房主可以开始游戏'); return; }
   if (!requireLockstep()) return;
   if (!app.peerId) {
     await pollRoom(app.roomCode);
     if (!app.peerId) { toast('等待队友加入后再开始'); return; }
   }
+  // 官方 ready 校验：memberList 两端都 isReady 才允许开始
+  await app.lockstep.getRoomInfo();
+  if (!app.lockstep.isAllReady()) {
+    toast('请等双方都点「准备」后再开始');
+    return;
+  }
   try {
     let round = (lastRoomRound || 0) + 1;
-    let groupKey = (lastRoomState && lastRoomState.groupKey) || '';
-    let members = (lastRoomState && lastRoomState.members) || [];
     if (app.cloud && app.roomCode) {
       const r = await app.cloud.startRoom(app.roomCode, {
         difficulty: app.difficulty,
@@ -859,24 +890,15 @@ async function roomStart() {
       });
       if (r && r.ok === false) { toast('开始失败：' + ((r && r.error) || '未知错误')); return; }
       round = (r && r.round) || round;
-      groupKey = (r && r.groupKey) || groupKey;
-      members = (r && r.members) || members;
-      lastRoomState = Object.assign({}, lastRoomState || {}, { groupKey, members, round });
+      lastRoomState = Object.assign({}, lastRoomState || {}, {
+        groupKey: r && r.groupKey, members: r && r.members, round
+      });
     }
-    // 房主本地先起局；此时不收帧，等队友 READY 后再广播 START
+    // 房主先本地起局，再广播 START；两端收到 START 时都会起局+开帧
     await ensureCoopRound(round, true);
-    pendingStartRound = round;
-    await app.lockstep.broadcast({
-      msg: 'PREPARE', round,
-      groupKey, members, difficulty: app.difficulty
-    });
-    if (readyWaitTimer) clearTimeout(readyWaitTimer);
-    readyWaitTimer = setTimeout(() => {
-      if (pendingStartRound === round) {
-        pendingStartRound = 0;
-        toast('队友尚未就绪，请点开始重试');
-      }
-    }, 8000);
+    await app.lockstep.broadcast('START');
+    startFramesForRound(round); // 房主自己也要 startGame，不能只等广播回传
+    toast('对局开始');
   } catch (e) {
     toast('开始失败：' + (e.errMsg || e.message || ''));
   }
@@ -911,8 +933,6 @@ async function startCoop(asHost, startOnly) {
 function leaveRoom() {
   if (roomWatcher) { try { roomWatcher.close(); } catch (e) {} roomWatcher = null; }
   stopRoomPolling();
-  if (readyWaitTimer) { clearTimeout(readyWaitTimer); readyWaitTimer = null; }
-  pendingStartRound = 0;
   activeFrameRound = 0;
   initializedRound = 0;
   coopStartingPromise = null;
@@ -929,6 +949,7 @@ function leaveRoom() {
   if (app.cloud && app.myRole) app.cloud.leaveRoom().catch(() => {});
   app.myRole = null; app.peerId = null; app.roomCode = null;
   app.mySeat = 0; app.hostClientId = 0;
+  app.myReady = false; app.allReady = false; app.memberReady = [false, false];
   app.netMode = false;
 }
 

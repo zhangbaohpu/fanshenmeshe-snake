@@ -86,7 +86,16 @@ function createLockstep() {
     hRoomInfo = (res) => { roomInfo = (res && res.data) || res || null; emit('roomInfo', roomInfo); };
     hGameStart = () => { gameStart = true; emit('gameStart'); };
     hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
-    hBroadcast = (res) => { emit('broadcast', res); };
+    // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
+    // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
+    hBroadcast = (res) => {
+      let msg = '';
+      if (typeof res === 'string') msg = res;
+      else if (res) {
+        msg = res.msg || (res.data && (typeof res.data === 'string' ? res.data : res.data.msg)) || '';
+      }
+      emit('broadcast', { msg, raw: res });
+    };
     hLogout = () => { isLogout = true; };
     hDisconnect = (res) => {
       isDisconnect = true;
@@ -200,7 +209,7 @@ function createLockstep() {
       return Promise.resolve(server.createRoom({
         maxMemberNum: 2,
         startPercent: 0,
-        needUserInfo: false
+        needUserInfo: true   // 与官方 demo 一致：memberList 带 isReady/role，供双方准备状态判断
       })).then((res) => {
         const data = (res && res.data) || {};
         accessInfo = data.accessInfo || '';
@@ -241,6 +250,22 @@ function createLockstep() {
     getHostClientId() { return hostClientId || selfClientId || 0; },
     isHost() { return mySeat === 0; },
 
+    /** 官方 memberList：两端都 isReady 房主才能开始（见官方 demo room.js） */
+    getMembers() {
+      const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
+      return list.map((m) => ({
+        clientId: m && m.clientId,
+        role: m && m.role,
+        isReady: !!(m && m.isReady),
+        nickName: m && (m.nickName || m.nickname) || ''
+      }));
+    },
+
+    isAllReady() {
+      const list = this.getMembers();
+      return list.length >= 2 && list.every((m) => m.isReady);
+    },
+
     getRoomInfo() {
       if (!inited) return Promise.resolve(null);
       return Promise.resolve(server.getRoomInfo()).then((res) => {
@@ -257,15 +282,17 @@ function createLockstep() {
       return Promise.resolve(server.updateReadyStatus({ accessInfo, isReady: !!isReady }));
     },
 
-    /** 房间广播：PREPARE / READY / START 都走官方 broadcastInRoom */
-    broadcast(payload) {
+    /**
+     * 房间广播：只传 msg（与官方 demo 完全一致）。
+     * 不要在 payload 里塞 round/groupKey 等自定义字段——平台不保证透传，
+     * 上一版正是依赖这些字段做握手，导致队友收不到回合、双方都不动。
+     */
+    broadcast(msg) {
       if (!inited) return Promise.resolve(null);
-      return Promise.resolve(server.broadcastInRoom(payload || {}));
+      return Promise.resolve(server.broadcastInRoom({ msg: String(msg || '') }));
     },
 
-    broadcastStart(round) {
-      return api.broadcast({ msg: 'START', round: round || 0 });
-    },
+    broadcastStart() { return api.broadcast('START'); },
 
     /**
      * 两端都要调用；startPercent=0 时仅一端调用不会收到帧。
@@ -281,7 +308,15 @@ function createLockstep() {
       frames.length = 0;
       currFrameIndex = 0;
       hasSetStart = false;
-      return Promise.resolve(server.startGame());
+      // 服务端 startGame 失败必须回滚本地标志，否则后续 uploadInput/重置
+      // 会被误判为"帧同步未连接"，且幂等守卫不再重试。
+      return Promise.resolve(server.startGame()).catch((e) => {
+        gameStart = false;
+        frameStart = false;
+        activeRound = 0;
+        emit('startFail', e);
+        throw e;
+      });
     },
 
     /** 上传一帧输入：actionList = [{p, a}] */
