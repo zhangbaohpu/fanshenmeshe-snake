@@ -174,6 +174,12 @@ async function initLockstep() {
       toast('帧同步通道异常，请退出本局重建房间');
     }
   });
+  // SDK 单例脏状态已由 SDK 层 logout→login 自动重建会话并从新建房成功：
+  // 用户全程无感，这里只清掉错误标记，不再提示「请退出小游戏重进」。
+  ls.on('sessionRebuilt', () => {
+    app.lockstepError = '';
+    console.log('[main] 帧同步会话已自动重建，房间重建成功');
+  });
   try {
     await ls.login();
     app.lockstepReady = true;
@@ -768,13 +774,12 @@ async function createRoom() {
   } catch (e) {
     app.roomCreating = false;
     const msg = (e && (e.errMsg || e.message)) || String(e);
-    // stopLockStep 相关是微信 SDK 内部状态没清干净的已知错误：底层 UDP 帧通道
-    // 已经脏了，客户端侧无法可靠自修复，明确提示用户重启小游戏，而不是让他
-    // 反复点「创建房间」陷入死循环。
+    // SDK 层已对 stopLockStep/undefined 这类脏状态做过 logout→login 会话重建并
+    // 自动重试一次建房；走到这里说明自动恢复也失败了，才提示用户重启小游戏。
     if (/stoplockstep|lockstep|undefined/i.test(msg)) {
       app.lockstepError = msg;
       toast('帧同步通道异常，请完全退出小游戏后重新进入');
-      console.warn('[main] createRoom SDK 状态异常，建议重启小游戏', e);
+      console.warn('[main] createRoom SDK 状态异常，会话重建后仍失败', e);
     } else {
       toast('创建房间失败：' + msg);
     }
@@ -1016,14 +1021,14 @@ function leaveRoom() {
   if (app.lockstep) {
     const st = app.lockstep.getState();
     const role = app.myRole === 'host' ? 'host' : 'guest';
-    // 关键：endGame / leaveRoom 内部都进了 SDK 串行队列，这里按「先结束帧同步、
-    // 再离房」顺序入队，就能保证 stopLockStep 落地后才离开房间。
-    // 旧代码是 endGame() 不等待 + leaveRoom() fire-and-forget + 立刻 reset()，
-    // 三个 SDK 调用互相踩踏，正是 stopLockStep:fail undefined 和下一局一端不动的根因。
-    // 绝不能在入队后立刻 reset()——会清掉排队调用依赖的 accessInfo/房间状态。
-    if (st.gameStart) app.lockstep.endGame();
+    // 只调 leaveRoom，不再额外调 endGame：
+    // onGameOver 已经调用过 endGame 结束帧同步；官方 demo 离房也只调
+    // ownerLeaveRoom/memberLeaveRoom。对同一 lockstep 实例 stop 两次会触发
+    // stopLockStep:fail undefined → SDK 单例脏 → 重建房间报错（真机已复现）。
+    // endGame() 现已在 SDK 层做成幂等，这里从调用方再去掉一处，双保险。
+    // leaveRoom 内部按「串行队列 → 离房 → 队尾 reset」顺序完成，不在此处提前 reset。
     if (st.accessInfo) app.lockstep.leaveRoom(role); // 其内部在队尾完成 reset
-    else app.lockstep.reset(); // 无房间可离，直接清本地状态
+    else { if (st.gameStart) app.lockstep.endGame(); app.lockstep.reset(); } // 无房间可离
   }
   lastRoomRound = null;
   lastRoomState = null;

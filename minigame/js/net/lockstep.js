@@ -65,6 +65,14 @@ function createLockstep() {
   let isDisconnect = false;
   let isLogout = false;
   let isConnected = true;
+  // 关键（真机「重建房间报 stopLockStep」根因）：微信 SDK 的 endGame 内部会执行
+  // stopLockStep。若对局结束时服务端 onGameEnd 已到达（SDK 内部已 stop 一次），
+  // 业务层 onGameOver 又调一次 endGame，就会对同一实例 stop 第二次 →
+  // stopLockStep:fail undefined → 单例脏 → 下次 createRoom 抛
+  // Cannot read properties of undefined (reading 'stopLockStep')。
+  // 用本标志保证「服务端 onGameEnd」与「主动 endGame」两条路径只 stop 一次。
+  let sdkGameEnded = false;
+  let sessionRebuildCount = 0; // 诊断：SDK 会话重建（logout+login）次数
 
   // 帧缓冲：与官方一致，先缓存再按节奏消费，抗网络抖动
   const frames = [];
@@ -127,8 +135,9 @@ function createLockstep() {
     hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
     // 只有 onGameStart 真正到达，才证明服务端已开局并开始下帧；
     // startGame() 返回成功只是「本地发起」，两者必须区分，否则 recv:0 时诊断会误报 start:1 假象。
-    hGameStart = () => { gameStart = true; serverStarted = true; startHeartbeat(); emit('gameStart'); };
-    hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
+    hGameStart = () => { gameStart = true; serverStarted = true; sdkGameEnded = false; startHeartbeat(); emit('gameStart'); };
+    // 服务端已结束对局：SDK 内部已经执行过 stopLockStep，标记下来防止重复 stop。
+    hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; sdkGameEnded = true; stopHeartbeat(); emit('gameEnd'); };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
     // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
     hBroadcast = (res) => {
@@ -285,22 +294,69 @@ function createLockstep() {
       });
     },
 
+    /**
+     * 会话重建（自愈核心）：微信 SDK 单例一旦因重复 stopLockStep 变脏，
+     * 官方恢复手段是重新建立游戏服务会话（等价于小游戏重启后重新 login）。
+     * 依次 logout → login，清掉 SDK 内部残留的 lockstep 引擎状态。
+     * 放进串行队列，排在前面所有生命周期调用之后。
+     */
+    rebuildSession() {
+      if (!inited) return Promise.resolve(null);
+      sessionRebuildCount++;
+      console.log('[lockstep] rebuildSession #' + sessionRebuildCount + ' (logout→login)');
+      return sdkChain(() => Promise.resolve(typeof server.logout === 'function' ? server.logout() : null))
+        .then(() => sdkChain(() => Promise.resolve(server.login())))
+        .then((res) => { sdkGameEnded = false; return res; })
+        .catch((e) => { console.warn('[lockstep] rebuildSession fail', e); return null; });
+    },
+
     /** 创建房间：返回 accessInfo（交给业务层映射到 5 位短码） */
     createRoom() {
       if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
       // 进串行队列：确保上一次 endGame/leaveRoom 的 stopLockStep 已彻底落地。
-      return sdkChain(() => Promise.resolve(server.createRoom({
+      const doCreate = () => sdkChain(() => Promise.resolve(server.createRoom({
         maxMemberNum: 2,
         startPercent: 0,
         needUserInfo: true   // 与官方 demo 一致：memberList 带 isReady/role，供双方准备状态判断
-      }))).then((res) => {
+      })));
+      return doCreate().then((res) => {
         const data = (res && res.data) || {};
         accessInfo = data.accessInfo || '';
         selfClientId = data.clientId || 0;
         hostClientId = selfClientId; // 建房者就是帧同步房间 owner
         mySeat = 0; // 房主固定 seat 0
         lockStepError = ''; // 新房间开始，清掉上一局遗留的 SDK 错误
+        sdkGameEnded = false;
         return { accessInfo, clientId: selfClientId, seat: 0 };
+      }).catch((e) => {
+        // 自愈：stopLockStep/undefined 是 SDK 单例脏状态的已知信号。
+        // 不再让用户「完全退出小游戏重进」——这里用官方会话重建（logout→login）
+        // 清掉脏状态后自动重试一次建房，用户全程无感。
+        const msg = (e && (e.errMsg || e.message)) || String(e);
+        if (!/stoplockstep|lockstep|undefined/i.test(msg)) {
+          lockStepError = msg;
+          emit('lockStepError', msg);
+          throw e;
+        }
+        console.warn('[lockstep] createRoom 命中 SDK 脏状态，尝试会话重建后重试：' + msg);
+        return api.rebuildSession().then(() => doCreate()).then((res) => {
+          const data = (res && res.data) || {};
+          accessInfo = data.accessInfo || '';
+          selfClientId = data.clientId || 0;
+          hostClientId = selfClientId;
+          mySeat = 0;
+          lockStepError = '';
+          sdkGameEnded = false;
+          emit('sessionRebuilt', { reason: msg });
+          return { accessInfo, clientId: selfClientId, seat: 0, recovered: true };
+        }).catch((e2) => {
+          // 重建后仍失败，才把明确的 SDK 错误透出给业务层提示
+          const msg2 = (e2 && (e2.errMsg || e2.message)) || String(e2);
+          lockStepError = msg2;
+          emit('lockStepError', msg2);
+          console.warn('[lockstep] createRoom 会话重建后仍失败：' + msg2);
+          throw e2;
+        });
       });
     },
 
@@ -492,6 +548,13 @@ function createLockstep() {
       activeRound = 0;
       stopHeartbeat();
       if (!inited) return Promise.resolve(null);
+      // 幂等：服务端 onGameEnd 或上一次调用已经 stop 过帧同步，就不再重复 stop。
+      // 这是 stopLockStep:fail undefined → 重建房间报错的直接触发点。
+      if (sdkGameEnded) {
+        console.log('[lockstep] endGame skipped (already ended)');
+        return Promise.resolve(null);
+      }
+      sdkGameEnded = true;
       return sdkChain(() => Promise.resolve(server.endGame())).then((res) => {
         if (res && res.errCode !== undefined && res.errCode !== 0) {
           const msg = 'stopLockStep:fail ' + res.errCode;
@@ -519,9 +582,11 @@ function createLockstep() {
         ? { accessInfo, assignToMinPosNum: true }
         : { accessInfo };
       return sdkChain(() => Promise.resolve(server[fn](arg))).then((res) => {
+        sdkGameEnded = true; // 离房即停止帧同步，防止后续重复 endGame
         api.reset();
         return res;
       }).catch(() => {
+        sdkGameEnded = true;
         api.reset(); // 即使 SDK 报错，本地状态也必须清掉，否则下次无法重建
         return null;
       });
@@ -560,6 +625,7 @@ function createLockstep() {
         accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
         lockStepError, serverStarted, startErrCode, startCallCount,
+        sdkGameEnded, sessionRebuildCount,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
@@ -587,6 +653,9 @@ function createLockstep() {
       svrFrameIndex = 0;
       hasSetStart = false;
       activeRound = 0;
+      // 注意：sdkGameEnded 与 sessionRebuildCount 不在 reset 里清。
+      // reset 会在离房队尾被调用，此时必须保留 sdkGameEnded=true 防止重复 stop；
+      // 真正的新对局标志由 createRoom / onGameStart 负责翻转。
     },
 
     destroy() {

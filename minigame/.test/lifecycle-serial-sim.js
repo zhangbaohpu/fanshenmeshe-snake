@@ -46,7 +46,8 @@ function makeServer(log) {
   return {
     gates,
     init() { return Promise.resolve({}); },
-    onSyncFrame() {}, onRoomInfoChange() {}, onGameStart() {}, onGameEnd() {},
+    onSyncFrame() {}, onRoomInfoChange() {}, onGameStart() {},
+    onGameEnd(fn) { this._gameEnd = fn; },
     onBroadcast() {}, onDisconnect() {}, onLogout() {}, onNetworkChange() {}, onShow() {},
     onLockStepError(fn) { this._lockErr = fn; },
     createRoom: gated('createRoom', { data: { accessInfo: 'ACC1', clientId: 1001 } }),
@@ -57,6 +58,8 @@ function makeServer(log) {
     startGame() { log.calls.push('startGame'); return Promise.resolve({ errCode: 0 }); },
     uploadFrame() {}, broadcastInRoom() {},
     endGame: gated('endGame', {}),
+    logout() { log.calls.push('logout'); return Promise.resolve({}); },
+    login() { log.calls.push('login'); return Promise.resolve({}); },
     memberLeaveRoom() { log.calls.push('memberLeaveRoom'); return Promise.resolve({}); },
     ownerLeaveRoom: gated('ownerLeaveRoom', {}),
     offSyncFrame() {}, offRoomInfoChange() {}, offGameStart() {}, offGameEnd() {},
@@ -169,6 +172,68 @@ async function main() {
   ok(st3.serverStarted === false, 'serverStarted 未到达保持 false');
   ok(/4014/.test(startFailMsg), 'startFail 事件携带错误码');
   ok(st3.startCallCount === 1, 'startCallCount 记录调用次数');
+
+  console.log('[4] endGame 幂等：onGameEnd 已 stop 后不再重复 stop（本次重建报错根因）');
+  const log4 = { calls: [] };
+  const server4 = makeServer(log4);
+  const ls4 = makeClient(server4);
+  await ls4.init();
+  const pC4 = ls4.createRoom();
+  await Promise.resolve(); await Promise.resolve();
+  server4.gates.createRoom.resolve();
+  await pC4;
+  ok(ls4.getState().sdkGameEnded === false, '建房后 sdkGameEnded=false（可对局）');
+  // 模拟服务端 onGameEnd 回调：SDK 内部已执行 stopLockStep
+  server4._gameEnd && server4._gameEnd();
+  ok(ls4.getState().sdkGameEnded === true, 'onGameEnd 后 sdkGameEnded=true');
+  // 业务层 onGameOver 再调 endGame（旧代码会二次 stop）
+  await ls4.endGame();
+  ok(log4.calls.filter((c) => c === 'endGame').length === 0,
+    'onGameEnd 后 endGame() 不再打到 SDK，杜绝二次 stopLockStep');
+  // 再调一次仍不重复
+  await ls4.endGame();
+  ok(log4.calls.filter((c) => c === 'endGame').length === 0, '重复 endGame() 始终幂等');
+
+  console.log('[5] createRoom 命中 SDK 脏状态时自动 logout→login 重建会话并重试');
+  const log5 = { calls: [] };
+  const server5 = makeServer(log5);
+  // 让第一次 createRoom 抛 stopLockStep 错误，第二次成功
+  let createAttempt = 0;
+  server5.createRoom = () => {
+    log5.calls.push('createRoom');
+    createAttempt++;
+    if (createAttempt === 1) {
+      return Promise.reject(new Error('Cannot read properties of undefined (reading stopLockStep)'));
+    }
+    return Promise.resolve({ data: { accessInfo: 'ACC5', clientId: 5001 } });
+  };
+  const ls5 = makeClient(server5);
+  let rebuilt = false;
+  ls5.on('sessionRebuilt', () => { rebuilt = true; });
+  await ls5.init();
+  const r5 = await ls5.createRoom();
+  ok(createAttempt === 2, '建房失败后自动重试了第二次');
+  ok(log5.calls.indexOf('logout') >= 0 && log5.calls.indexOf('login') >= 0,
+    '重试前执行了 logout + login 会话重建');
+  ok(log5.calls.indexOf('logout') < log5.calls.lastIndexOf('createRoom'),
+    '会话重建发生在重试建房之前');
+  ok(r5 && r5.recovered === true, '自愈成功的建房返回 recovered 标记');
+  ok(rebuilt === true, 'sessionRebuilt 事件已发出');
+  ok(ls5.getState().sessionRebuildCount === 1, 'sessionRebuildCount 记录 1 次重建');
+  ok(ls5.getState().lockStepError === '', '自愈成功后清掉 SDK 错误');
+  ok(ls5.getState().accessInfo === 'ACC5', '自愈后拿到新房间 accessInfo');
+
+  console.log('[6] 非 SDK 脏状态的建房失败不触发会话重建，直接抛出');
+  const log6 = { calls: [] };
+  const server6 = makeServer(log6);
+  server6.createRoom = () => { log6.calls.push('createRoom'); return Promise.reject(new Error('network timeout')); };
+  const ls6 = makeClient(server6);
+  await ls6.init();
+  let thrown6 = false;
+  try { await ls6.createRoom(); } catch (e) { thrown6 = true; }
+  ok(thrown6, '普通网络错误直接抛出');
+  ok(log6.calls.indexOf('logout') === -1, '普通错误不触发会话重建');
+  ok(log6.calls.filter((c) => c === 'createRoom').length === 1, '普通错误不重试建房');
 
   console.log('\n全部通过：' + pass + ' 项断言');
 }
