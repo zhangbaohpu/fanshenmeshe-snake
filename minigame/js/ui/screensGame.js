@@ -137,11 +137,12 @@ function renderNetDiag(app, W, padY) {
   const rdy = app.allReady ? '1' : '0';
   const errc = ls ? (ls.startErrCode || 0) : 0;
   const calls = ls ? (ls.startCallCount || 0) : '-';
-  // start=本地调用 / srv=服务端确认开局 / err=startGame业务码。
-  // 三者组合能精确定位：start1 srv0 err4014=服务端拒绝开局；
-  // start1 srv1 recv0=服务端开了局但本机收不到帧（UDP 通道）；recv>0 step0=帧到了逻辑没走。
+  const heal = ls ? (ls.startRetryCount || 0) : '-';   // 开局看门狗自愈次数
+  // call=本地调用 / srv=服务端确认开局 / err=startGame业务码 / heal=开局自愈次数。
+  // 组合定位：call1 srv0 heal0=开局无帧待自愈；heal>0=已自动重建会话重发；
+  // srv1 recv0=服务端开了局但本机收不到帧；recv>0 step0=帧到了逻辑没走。
   const line1 = 'NET rdy:' + rdy + ' call:' + call + ' srv:' + srv +
-    ' err:' + errc + ' calls:' + calls;
+    ' err:' + errc + ' calls:' + calls + ' heal:' + heal;
   const line2 = '    frame:' + fs + ' recv:' + rf + ' step:' + step + ' mem:' + mc;
   D.mono(line1, W / 2, padY + 176, { size: 8, color: C.muted, align: 'center' });
   D.mono(line2, W / 2, padY + 188, { size: 8, color: C.muted, align: 'center' });

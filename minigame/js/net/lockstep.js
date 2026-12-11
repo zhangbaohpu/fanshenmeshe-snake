@@ -91,6 +91,16 @@ function createLockstep() {
   let serverStarted = false; // 诊断：onGameStart 真正到达（服务端已开局下帧），区别于本地调用过 startGame
   let startErrCode = 0;      // 诊断：startGame 返回的业务码（0=成功，如 4014=状态异常）
   let startCallCount = 0;    // 诊断：startGame 实际调用次数（幂等守卫是否挡住重试）
+  // 开局看门狗：startGame 返回成功但服务端不下帧时（官方 Q1：会话残留/房间服务
+  // 连接失效），本地 gameStart=true 会让幂等守卫挡死一切重试。开帧后若超时仍未
+  // 收到 onGameStart/帧，按官方手段 logout→login 重建房间服务会话并强制重发
+  // startGame，最多 2 次，避免死循环。这样用户点一次开始就能自动恢复，不再卡死。
+  let startWatchdogTimer = null;
+  let startRetryCount = 0;
+  let lastHealRound = 0;       // 最近一次自愈针对的回合：重发该回合时不重置计数
+  // 3 秒无帧即自愈（真机 UDP 正常开局 <1s）。可用全局覆盖以便测试快进。
+  const START_WATCHDOG_MS = (typeof globalThis !== 'undefined' && globalThis.__START_WATCHDOG_MS__) || 3000;
+  const START_MAX_RETRY = 2;
 
   /**
    * 房间生命周期串行队列（关键修复）。
@@ -135,7 +145,7 @@ function createLockstep() {
     hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
     // 只有 onGameStart 真正到达，才证明服务端已开局并开始下帧；
     // startGame() 返回成功只是「本地发起」，两者必须区分，否则 recv:0 时诊断会误报 start:1 假象。
-    hGameStart = () => { gameStart = true; serverStarted = true; sdkGameEnded = false; startHeartbeat(); emit('gameStart'); };
+    hGameStart = () => { gameStart = true; serverStarted = true; sdkGameEnded = false; stopStartWatchdog(); startHeartbeat(); emit('gameStart'); };
     // 服务端已结束对局：SDK 内部已经执行过 stopLockStep，标记下来防止重复 stop。
     hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; sdkGameEnded = true; stopHeartbeat(); emit('gameEnd'); };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
@@ -151,7 +161,14 @@ function createLockstep() {
       }
       emit('broadcast', { msg, round, raw: res });
     };
-    hLogout = () => { isLogout = true; };
+    hLogout = () => {
+      isLogout = true;
+      // 官方要求：收到 onLogout 后需自行选择合适时机重新 login 重连回服务器。
+      // 旧代码只标记不重连，房间服务连接就此断掉，之后 startGame 返回成功却
+      // 永远不下帧。这里立即重连（无房间时只 login，有房间时 login+reconnect）。
+      console.warn('[lockstep] onLogout，自动重连房间服务');
+      doReconnect();
+    };
     hLockError = (res) => {
       // SDK 内部帧同步错误（如 stopLockStep:fail undefined）。这类错误一旦出现，
       // 底层 UDP 通道往往已脏，后续新局会卡顿；必须记录并在诊断条暴露。
@@ -206,6 +223,8 @@ function createLockstep() {
 
   function onSyncFrame(res) {
     if (!res) return;
+    // 收到真实帧即证明服务端已开局，停掉看门狗避免多余自愈
+    stopStartWatchdog();
     svrFrameIndex = res.frameId || 0;
     receivedFrames++;
     frames.push(res);
@@ -223,7 +242,15 @@ function createLockstep() {
   }
 
   function doReconnect() {
-    if (!server || !accessInfo) return;
+    if (!server) return;
+    // 房间服务掉线（onLogout）且还没进房间：只需 login 重连回服务器（官方要求）。
+    // 旧代码在这里直接 return，导致 onLogout 后再也连不上，后续 startGame 返回
+    // 成功却不下帧。
+    if (!accessInfo) {
+      Promise.resolve(server.login()).then(() => { isLogout = false; emit('reconnected'); })
+        .catch((e) => emit('reconnectFail', e));
+      return;
+    }
     const task = isLogout
       ? server.login().then(() => server.reconnect({ accessInfo }))
       : server.reconnect({ accessInfo });
@@ -234,6 +261,47 @@ function createLockstep() {
       reconnecting = true;
       emit('reconnecting');
     }).catch((e) => emit('reconnectFail', e));
+  }
+
+  /** 停掉开局看门狗 */
+  function stopStartWatchdog() {
+    if (startWatchdogTimer) { clearTimeout(startWatchdogTimer); startWatchdogTimer = null; }
+  }
+
+  /**
+   * 开局看门狗：startGame 成功后等待服务端真正下帧（onGameStart / onSyncFrame）。
+   * 若超时仍未下帧，说明房间服务会话残留/失效（官方 Q1 头号原因），本地
+   * gameStart=true 又会挡住幂等重试。此时按官方恢复手段 logout→login 重建
+   * 会话，清掉本地开帧标志后强制重发 startGame。两端都跑同样逻辑，能对齐。
+   */
+  function armStartWatchdog(round) {
+    stopStartWatchdog();
+    startWatchdogTimer = setTimeout(() => {
+      startWatchdogTimer = null;
+      // 已经收到帧或已在推进：说明开局成功，无需自愈
+      if (serverStarted || receivedFrames > 0 || frameStart) return;
+      if (!inited || !accessInfo || !gameStart) return;
+      if (startRetryCount >= START_MAX_RETRY) {
+        console.warn('[lockstep] 开局自愈已达上限(' + startRetryCount + ')，仍无帧');
+        emit('startStalled', { round });
+        return;
+      }
+      startRetryCount++;
+      lastHealRound = round; // 标记这是针对该回合的自愈重发
+      console.warn('[lockstep] 开局看门狗：startGame 后 ' + START_WATCHDOG_MS +
+        'ms 无帧，重建会话后强制重发 startGame（第 ' + startRetryCount + ' 次）');
+      emit('startSelfHeal', { round, attempt: startRetryCount });
+      // 清掉本地开帧标志，绕过幂等守卫；重建会话（logout→login）后重发。
+      gameStart = false;
+      activeRound = 0;
+      serverStarted = false;
+      frameStart = false;
+      frames.length = 0;
+      api.rebuildSession().then(() => {
+        if (!inited || !accessInfo) return;
+        return api.startGame(round);
+      }).catch((e) => console.warn('[lockstep] 开局自愈失败', e));
+    }, START_WATCHDOG_MS);
   }
 
   function bindWxEvents() {
@@ -468,6 +536,8 @@ function createLockstep() {
       if (!inited) return Promise.resolve(null);
       const r = Number(round) || 0;
       if (r && activeRound === r && gameStart) return Promise.resolve(null);
+      // 全新回合（非自愈重发）清零重试计数与自愈标记
+      if (r !== lastHealRound) { startRetryCount = 0; lastHealRound = 0; }
       activeRound = r;
       gameStart = true;
       serverStarted = false; // 新回合等待 onGameStart 到达才置真
@@ -498,6 +568,9 @@ function createLockstep() {
         }
         startErrCode = 0;
         startHeartbeat(); // 本地确认已发起，立即开始心跳（onGameStart 事件到达时会幂等复用）
+        // 武装看门狗：若 N ms 内服务端仍未真正下帧，触发会话重建自愈。
+        // 收到 onGameStart 或第一帧时会自动解除（见 hGameStart / onSyncFrame）。
+        if (!serverStarted && receivedFrames === 0) armStartWatchdog(r);
         console.log('[lockstep] startGame ok round=' + r + ' seat=' + mySeat + ' res=' +
           (res && res.errCode !== undefined ? 'errCode=' + res.errCode : 'ok'));
         return res;
@@ -546,6 +619,7 @@ function createLockstep() {
       gameStart = false;
       frameStart = false;
       activeRound = 0;
+      stopStartWatchdog();
       stopHeartbeat();
       if (!inited) return Promise.resolve(null);
       // 幂等：服务端 onGameEnd 或上一次调用已经 stop 过帧同步，就不再重复 stop。
@@ -625,12 +699,15 @@ function createLockstep() {
         accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
         lockStepError, serverStarted, startErrCode, startCallCount,
-        sdkGameEnded, sessionRebuildCount,
+        sdkGameEnded, sessionRebuildCount, startRetryCount, isLogout,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
 
     reset() {
+      stopStartWatchdog();
+      startRetryCount = 0;
+      lastHealRound = 0;
       frames.length = 0;
       accessInfo = '';
       selfClientId = 0;

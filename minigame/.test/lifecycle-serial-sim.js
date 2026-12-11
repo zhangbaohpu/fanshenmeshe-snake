@@ -46,9 +46,10 @@ function makeServer(log) {
   return {
     gates,
     init() { return Promise.resolve({}); },
-    onSyncFrame() {}, onRoomInfoChange() {}, onGameStart() {},
+    onSyncFrame(fn) { this._syncFrame = fn; }, onRoomInfoChange() {}, onGameStart() {},
     onGameEnd(fn) { this._gameEnd = fn; },
-    onBroadcast() {}, onDisconnect() {}, onLogout() {}, onNetworkChange() {}, onShow() {},
+    onBroadcast() {}, onDisconnect() {},
+    onLogout(fn) { this._logout = fn; }, onNetworkChange() {}, onShow() {},
     onLockStepError(fn) { this._lockErr = fn; },
     createRoom: gated('createRoom', { data: { accessInfo: 'ACC1', clientId: 1001 } }),
     joinRoom() { log.calls.push('joinRoom'); return Promise.resolve({ data: { clientId: 1002 } }); },
@@ -68,16 +69,24 @@ function makeServer(log) {
   };
 }
 
-function makeClient(server) {
+function makeClient(server, extraGlobals) {
   const sandbox = {
     module: { exports: {} }, exports: {}, console,
     wx: { getGameServerManager() { return server; } },
-    setInterval, clearInterval, setTimeout, clearTimeout
+    setInterval, clearInterval, setTimeout, clearTimeout,
+    // 测试统一缩短看门狗，避免默认 3s 定时器拖住进程退出
+    __START_WATCHDOG_MS__: 20
   };
+  Object.assign(sandbox, extraGlobals || {});
+  // globalThis 在 vm context 里指向 sandbox 自身，把看门狗时长注入进去
+  sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox, { filename: 'lockstep.js' });
   return sandbox.module.exports.createLockstep();
 }
+
+/** 等待若干毫秒（用于看门狗定时自愈测试） */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   console.log('[1] 生命周期严格串行：createRoom → endGame → leaveRoom → createRoom');
@@ -234,6 +243,65 @@ async function main() {
   ok(thrown6, '普通网络错误直接抛出');
   ok(log6.calls.indexOf('logout') === -1, '普通错误不触发会话重建');
   ok(log6.calls.filter((c) => c === 'createRoom').length === 1, '普通错误不重试建房');
+
+  console.log('[7] 开局看门狗：startGame 成功但服务端不下帧 → 重建会话并强制重发');
+  const log7 = { calls: [] };
+  const server7 = makeServer(log7);
+  // 覆盖 startGame 计数（gated createRoom 用默认即可）
+  server7.startGame = () => { log7.calls.push('startGame'); return Promise.resolve({ errCode: 0 }); };
+  const ls7 = makeClient(server7, { __START_WATCHDOG_MS__: 20 });
+  let healEvents = 0;
+  ls7.on('startSelfHeal', () => { healEvents++; });
+  await ls7.init();
+  const pC7 = ls7.createRoom();
+  await Promise.resolve(); await Promise.resolve();
+  server7.gates.createRoom.resolve();
+  await pC7;
+  // 开一局：startGame 返回成功但永不触发 onGameStart / onSyncFrame
+  await ls7.startGame(1);
+  ok(log7.calls.filter((c) => c === 'startGame').length === 1, '首次 startGame 调用一次');
+  // 等待看门狗触发（20ms * 2 次余量）
+  await sleep(90);
+  ok(healEvents >= 1, '无帧时触发了开局自愈事件');
+  ok(log7.calls.filter((c) => c === 'startGame').length >= 2, '自愈后强制重发了 startGame（绕过幂等守卫）');
+  ok(log7.calls.indexOf('logout') >= 0 && log7.calls.indexOf('login') >= 0,
+    '自愈过程执行了 logout→login 会话重建');
+  ok(ls7.getState().startRetryCount >= 1, 'startRetryCount 记录自愈次数');
+  ls7.reset(); // 停掉心跳定时器，让测试进程能退出
+
+  console.log('[8] onLogout 后自动 login 重连（官方要求，旧代码只标记不重连）');
+  const log8 = { calls: [] };
+  const server8 = makeServer(log8);
+  const ls8 = makeClient(server8);
+  await ls8.init();
+  ok(typeof server8._logout === 'function', 'onLogout 回调已注册');
+  const loginBefore = log8.calls.filter((c) => c === 'login').length;
+  // 无 accessInfo（未建房）时触发 onLogout：官方要求只 login 重连回服务器
+  server8._logout && server8._logout();
+  await sleep(5);
+  const loginAfter = log8.calls.filter((c) => c === 'login').length;
+  ok(loginAfter > loginBefore, 'onLogout 后自动调用了 login 重连（无房间也可重连）');
+  ok(ls8.getState().isLogout === false, '重连成功后 isLogout 复位');
+
+  console.log('[9] 收到帧后看门狗解除，不再误触发自愈');
+  const log9 = { calls: [] };
+  const server9 = makeServer(log9);
+  server9.startGame = () => { log9.calls.push('startGame'); return Promise.resolve({ errCode: 0 }); };
+  const ls9 = makeClient(server9, { __START_WATCHDOG_MS__: 30 });
+  let heal9 = 0;
+  ls9.on('startSelfHeal', () => { heal9++; });
+  await ls9.init();
+  const pC9 = ls9.createRoom();
+  await Promise.resolve(); await Promise.resolve();
+  server9.gates.createRoom.resolve();
+  await pC9;
+  await ls9.startGame(1);
+  // 模拟服务端立刻下帧（触发 onSyncFrame → 停看门狗）
+  server9._syncFrame && server9._syncFrame({ frameId: 1, actionList: [] });
+  await sleep(80);
+  ok(heal9 === 0, '收到帧后看门狗不再触发自愈');
+  ok(log9.calls.filter((c) => c === 'startGame').length === 1, '开局成功后不重复 startGame');
+  ls9.reset(); // 停掉心跳定时器
 
   console.log('\n全部通过：' + pass + ' 项断言');
 }

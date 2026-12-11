@@ -180,6 +180,15 @@ async function initLockstep() {
     app.lockstepError = '';
     console.log('[main] 帧同步会话已自动重建，房间重建成功');
   });
+  // 开局看门狗：房主点开始后服务端迟迟不下帧，SDK 层自动重建会话并强制重发
+  // startGame。给用户一个轻提示说明正在自愈，避免误以为卡死而反复点开始。
+  ls.on('startSelfHeal', (d) => {
+    console.warn('[main] 开局自愈 ' + ((d && d.attempt) || '?') + ' round=' + ((d && d.round) || '?'));
+    toast('正在同步对局，请稍候…');
+  });
+  ls.on('startStalled', () => {
+    toast('连接不稳定，请退出房间重新进入');
+  });
   try {
     await ls.login();
     app.lockstepReady = true;

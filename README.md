@@ -33,6 +33,7 @@
 - **开局帧驱动（房主点开始就要动的根因）**：建房 `startPercent:0`，官方语义是**只要有一个人调用 `startGame` 服务端就下帧**——房主自己调一次即可，不必等队友。房主 `roomStart` 里 `startFramesForRound()`（真正开帧）**排在 START 广播之前**，广播走 fire-and-forget（`Promise.resolve(...).catch`），杜绝真机上 `broadcastInRoom` 延迟/失败时房主开不了帧导致两端都不动。队友收到 START 或轮询兜底（`startRemoteCoop`）也各自开帧，均无云函数往返前置。开局后每秒上传心跳帧维持帧节奏；收到帧超缓冲阈值才 `frameStart=true`，主循环持续消费帧驱动确定性逻辑
 - **准备状态同步**：唯一来源是帧同步房间成员 `memberList.isReady`（官方 `updateReadyStatus` 写入）。`getRoomInfo()` 返回 `{data:{roomInfo}}` 需正确解包；成员按 `role=1 房主 / role=0 队友` 归一为固定顺序，本机 `myReady` 按 `clientId` 判定，避免两端顺序不同导致串位。房间页 600ms 主动回拉 `getRoomInfo()`，不依赖 `onRoomInfoChange` 回调是否及时触发；点准备后延迟 400ms 回拉，防止读到未生效的旧状态
 - **房间生命周期串行 + 幂等 stop（结束/重建不报错的根因）**：`endGame`→`leaveRoom`→`createRoom` 必须经过串行队列 `sdkChain`，上一个 Promise 落地后才发起下一个。微信 SDK 底层 UDP 引擎在 `endGame` 时内部执行 `stopLockStep`，同一实例 **stop 两次** 会触发 `stopLockStep:fail undefined` → 单例变脏 → 重建房间直接抛 `Cannot read properties of undefined (reading 'stopLockStep')`。双重 stop 的真正来源：服务端 `onGameEnd` 已 stop 一次，业务层 `onGameOver`/离房又各调一次。修复三处：① `endGame` 用 `sdkGameEnded` 标志做幂等，服务端已结束或离房后不再重复 stop；② `leaveRoom` 移除额外 `endGame`（对齐官方 demo，离房只调 `ownerLeaveRoom`/`memberLeaveRoom`）；③ `createRoom` 若命中脏状态错误，自动 `logout`→`login` 重建游戏服务会话并重试一次（依据官方「重连需重新 login」），用户全程无感，不必手动重启小游戏。仍失败才提示重启。错误写入 `getState().lockStepError` 并显示在游戏内诊断条
+- **开局看门狗自愈（startGame 成功却不下帧的根因）**：官方 Q1 明确 `startGame` 返回 `errCode:0` 只代表请求被接收，不代表进入帧同步；头号原因是「上次未正常结束的旧房间影响新开局」。真机诊断 `calls:1 err:0 srv:0 recv:0` 即此症。修复：① 官方要求 `onLogout` 后必须重新 `login`，旧代码只标记不重连 → 房间服务连接断掉后 startGame 永远不下帧，现改为收到 `onLogout` 立即重连（无房间只 login，有房间 login+reconnect），`doReconnect` 在无 accessInfo 时也 login；② `startGame` 后武装 3 秒看门狗，若服务端始终不下帧（onGameStart/帧都没到），按官方手段 `logout`→`login` 重建会话并强制重发 `startGame`（清掉本地标志绕过幂等守卫），最多 2 次；收到帧/onGameStart 自动解除。诊断条新增 `heal:` 显示自愈次数
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
@@ -137,7 +138,7 @@ for f in .test/*.js; do node "$f" || break; done
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
-- `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等（onGameEnd 后不再 stop）、脏状态自动 logout→login 重建会话并重试、普通错误不重建（35 项）
+- `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗自愈（无帧时重建会话强制重发 startGame）、onLogout 自动 login 重连、收到帧后自愈解除、普通错误不重建（45 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
 
 ---
