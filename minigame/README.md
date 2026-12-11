@@ -1,6 +1,6 @@
-# 烦什么蛇 · 微信小游戏（一期代码）
+# 烦什么蛇 · 微信小游戏
 
-赛博霓虹文字贪吃蛇。一期：**单人行动** + **联网双人合作** + 词云 + 数据中心 + 云存档。
+赛博霓虹文字贪吃蛇。功能：**单人行动** + **联网双人实时对战** + 词云 + 数据中心 + 云存档 + 个人榜/组队榜 + 后台管理。
 
 > 配套文档（在上一级目录）：
 > 《文字贪吃蛇-总体方案.md》架构与分期 ·《文字贪吃蛇-数据库设计.md》集合与云函数 ·《文字贪吃蛇-开发准备清单.md》上线准备
@@ -23,35 +23,60 @@
 
 ---
 
-## 二、开云开发（解锁联网双人 + 跨设备存档）
+## 二、联网双人架构（微信官方帧同步）
 
-1. 开发者工具点「云开发」→ 开通（选按量计费，初期免费额度够用），记下**环境 ID**
-2. 把环境 ID 填到 `js/config.js` 的 `CLOUD_ENV`（留空则用默认环境）
-3. 在云开发控制台创建 7 个集合：
+**实时对战走微信官方帧同步服务**（`wx.getGameServerManager` / `GameServerManager`），不是云函数轮询：
 
-| 集合 | 用途 | 权限建议 |
-|---|---|---|
-| `players` | 玩家身份 + 累计统计 | 仅云函数可读写 |
-| `rounds` | 每局明细 | 仅云函数可读写 |
-| `word_stats` | 全局词云聚合 | 所有人可读、仅云函数可写 |
-| `purge_log` | 删除审计 | 仅云函数 |
-| `rooms` | 联网房间状态 | 仅云函数 |
-| `config` | 品牌显示名等远程配置 | 所有人可读、仅云函数可写 |
+- 网络只传**方向输入**（每帧一个极小的 `{p, a}` 指令），不搬蛇的位置、词池、分数
+- 两端用**相同 seed**（`房间短码#回合`）+ **相同确定性逻辑**推进，状态天然一致
+- 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
+- 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
+- 断线自动重连，靠 `maxFrameId` 补帧追平
 
-4. 上传云函数：在 `cloudfunctions/` 每个子目录上**右键 → 上传并部署 → 云端安装依赖**
-   - `submitRound` / `deleteMyData` / `getMyProfile` / `getMyRecords` / `getGlobalCloud` / `cleanExpired` / `room`
-5. 配定时器：`cleanExpired` 设为每日触发一次（云开发控制台 → 云函数 → 定时触发）
-6. 编译后：主菜单选「双人组队」→ 创建房间拿房间号 → 另一台设备/另一个开发者工具实例输入房间号加入 → 房主点开始
+云函数 `room` 只做四件事：建/加房、把 `accessInfo` 绑定到 5 位短码、分配回合号、维护组队榜组信息（`groupKey`）。
+
+> 支持的设备：安卓 / iOS 微信。**鸿蒙（ohos）不支持 LockStep**，此类环境首页/单人正常玩，双人入口会明确提示不可用。
+
+### 帧同步相关文件
+
+| 文件 | 作用 |
+|---|---|
+| `game.json` → `lockStepOptions` | `gameTick:33` / `heartBeatTick:2000` / `offlineTimeLength:10000` / `UDPReliabilityStrategy:3`（与官方 demo 一致） |
+| `js/net/lockstep.js` | 官方 GameServerManager 封装：login/createRoom/joinRoom/startGame/收帧/上传/断线重连 |
+| `js/core/prng.js` | 种子伪随机（mulberry32），两端同序列 |
+| `js/modes/coopOnline.js` | 确定性玩法：`onFrame` 消费两端输入，固定顺序推进，同种子还原全部状态 |
+| `cloudfunctions/room/index.js` | 房间管理 + accessInfo 映射 + 回合分配 + 组队组信息 |
 
 ---
 
-## 三、联网双人真机验证要点
+## 三、开云开发（解锁联网双人 + 跨设备存档 + 排行榜）
 
-- 模拟器看不到跨设备同步，**必须两台真机**（或真机 + 开发者工具）
-- 房间号 5 位，剔除了易混字符 O/0/I/1
-- 房主青色蛇、队友品红蛇，不下发昵称头像（守住"只存 openid"合规底线）
-- 房主权威：逻辑在房主端跑，每 120ms 上传快照，队友端渲染
-- 房间 2 小时无状态变更自动过期
+1. 开发者工具点「云开发」→ 开通（按量计费，初期免费额度够用）
+2. 环境 ID 已填在 `js/config.js` 的 `CLOUD_ENV`（`cloud1-d1ggzzpwwa3109113`）
+3. 云开发控制台创建 8 个集合（均已建好）：
+
+| 集合 | 用途 |
+|---|---|
+| `players` | 玩家身份 + 累计统计 + 头像昵称 |
+| `rounds` | 每局明细（含 teamScore/perPlayer/matchId） |
+| `word_stats` | 全局词云聚合 |
+| `word_bank` | 词库（本局随机取词） |
+| `purge_log` | 删除审计 |
+| `rooms` | 联网房间状态 + accessInfo + groupKey |
+| `config` | 品牌显示名等远程配置 |
+| `team_groups` | 组队榜按组累计 |
+
+4. 上传云函数：`cloudfunctions/` 下 12 个子目录逐个**右键 → 上传并部署 → 云端安装依赖**
+   - `submitRound` / `getMyProfile` / `getMyRecords` / `getGlobalCloud` / `deleteMyData` / `cleanExpired`
+   - `room` / `getRank` / `updateProfile` / `getWords` / `adminData` / `teamRank`
+5. 配定时器：`cleanExpired` 设为每日触发一次
+4. 后台 `admin/index.html` 通过 `adminData` 云函数 + HTTP 网关访问，运营配置写入 `config` 集合
+5. 编译后：主菜单选「双人组队」→ 创建房间拿房间号 → 另一台设备输入房间号加入 → 房主点开始
+
+### 上线前必做
+
+- **公众平台开通「游戏服务 / 帧同步」能力**：若安卓真机报 `getGameServerManager` 相关错误，到 mp 后台能力地图开通（基础库 2.8.0+ 内置，无需额外 SDK）
+- 真机验证必须**两台设备**（模拟器验证不了 UDP 通道）：建房/加房 → 双方点开始 → 两条蛇都实时动、吃词两边同步、不卡
 
 ---
 
@@ -59,51 +84,52 @@
 
 ```
 minigame/
-├── game.js                    原生小游戏入口（微信开发者工具 / 提审发布用）
-├── game.json                  小游戏配置，含 openDataContext
-├── app.js / app.json / app.wxss  小程序壳入口（WorkBuddy 预览用）
-├── pages/index/               全屏 Canvas 页面，兼容层桥接到小游戏主控制器
-├── project.config.json        AppID + 项目设置（compileType: game）
+├── game.js / game.json          小游戏原生入口（含 lockStepOptions）
+├── app.js / app.json / app.wxss  小程序壳（WorkBuddy 预览用）
+├── pages/index/                  全屏 Canvas 页面（兼容层桥接）
+├── project.config.json           AppID + compileType: game
 ├── js/
-│   ├── platform/compat.js     小游戏 API → 小程序运行时兼容层
-│   ├── config.js              所有可调参数（词库外的常量）
-│   ├── main.js                启动、屏幕路由、输入、游戏循环、事件订阅
+│   ├── platform/compat.js        小游戏 API → 小程序运行时兼容层
+│   ├── config.js                 全局常量（云环境/颜色/难度/房间配置）
+│   ├── main.js                   启动、屏幕路由、输入、游戏循环、帧同步接线
 │   ├── core/
-│   │   ├── eventBus.js        事件总线 onEat/onCombo/onGameOver
-│   │   ├── modeRegistry.js    玩法注册表
-│   │   ├── roundRecord.js     标准对局记录（含预留字段）
-│   │   └── adapterInterface.js 存储适配器契约
+│   │   ├── eventBus.js           事件总线 onEat/onCombo/onGameOver
+│   │   ├── modeRegistry.js       玩法注册表
+│   │   ├── prng.js               种子伪随机（确定性根基）
+│   │   ├── roundRecord.js        标准对局记录
+│   │   ├── foodLayout.js         词格布局
+│   │   └── adapterInterface.js   存储适配器契约
 │   ├── modes/
-│   │   ├── solo.js            ModePlugin：单人
-│   │   └── coopOnline.js      ModePlugin：联网双人合作
+│   │   ├── solo.js               ModePlugin：单人
+│   │   └── coopOnline.js         ModePlugin：联网双人（确定性帧同步）
+│   ├── net/
+│   │   └── lockstep.js           官方帧同步封装
 │   ├── adapters/
-│   │   ├── localAdapter.js    本地存档（原型格式）
-│   │   └── cloudAdapter.js    云开发 + 房间同步
-│   ├── systems/
-│   │   ├── wordCloud.js       词云聚合（订阅 onEat）
-│   │   ├── particles.js       粒子特效（订阅 onEat）
-│   │   └── audio.js           音效（订阅 onEat）
-│   ├── ui/
-│   │   ├── draw.js            Canvas 绘制基础 + 按钮热区
-│   │   ├── renderBoard.js     棋盘/HUD/词云绘制
-│   │   ├── screens.js         菜单类屏幕
-│   │   └── screensGame.js     游戏/数据类屏幕
-│   └── data/
-│       └── wordBank.js        固定词库 32 条（不可用户投稿）
-├── openDataContext/
-│   └── index.js               微信官方好友榜（独立域）
-├── cloudfunctions/            7 个云函数
-└── .test/smoke.js             冒烟测试（node .test/smoke.js）
+│   │   ├── localAdapter.js       本地存档
+│   │   └── cloudAdapter.js       云开发 + 房间接口
+│   ├── systems/                  词云 / 粒子 / 音效 / 用户资料 / 键盘
+│   ├── ui/                       Canvas 绘制与各类屏幕
+│   └── data/wordBank.js        离线兜底词库
+├── openDataContext/index.js      微信官方好友榜（独立域）
+├── cloudfunctions/               12 个云函数
+├── assets/audio/                 BGM 与音效
+└── .test/                        22 套回归测试
 ```
 
 ---
 
-## 五、架构要点（为什么这么分层）
+## 五、测试
 
-- **玩法插件化**：`solo` / `coopOnline` 都实现 `ModePlugin` 五方法（`init/onInput/tick/getState/settle`）。加新玩法只写规则，不动屏幕/存档/词云。
-- **事件总线**：玩法吃到词只 `emit('onEat')`，词云/粒子/音效各自订阅。三期做"文字接龙"时这些能力自动复用。
-- **存储适配器**：`LocalStorageAdapter` / `CloudAdapter` 实现同一接口，换后端只换对象。
-- **数据前瞻**：`roundRecord.js` 已预留 `roomId/matchId/seasonId/participants/serverVerified`，二期做多人/排位不用重建集合。
+```bash
+cd minigame
+for f in .test/*.js; do node "$f" || break; done
+```
+
+22 套测试，重点：
+- `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
+- `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构断言（51 项）
+- `team-rank-sim.js` — 组队榜按组累计、同局幂等
 
 ---
 
@@ -112,27 +138,16 @@ minigame/
 | 事项 | 状态 | 说明 |
 |---|---|---|
 | 名字查重"烦什么蛇" | 待办 | 备案前在公众平台查重，备案后锁死不能改 |
-| 类目确认个人主体可选 | 待办 | 注册时看平台提示，不行办个体户 |
+| 类目确认个人主体可选 | 待办 | 游戏类目；个人主体走 IAA 广告变现，不能内购 |
 | 联网双人是否需版号 | 待办 | 提审前问客服，留书面答复；有疑虑先只上单人 |
 | 小程序备案 | 待办 | 7–20 工作日，短信核验 24h 内完成 |
-| 隐私指引 | 待办 | 据实声明 openid 用于识别玩家、存储 180 天 |
+| 隐私指引 | 待办 | 据实声明 openid 用于识别玩家、头像昵称、存储 180 天 |
 | 实名认证 + 防沉迷 | 待办 | 所有小游戏强制 |
-| 音效文件（可选） | 待办 | 放 `assets/audio/`，用 `Audio.configure()` 接 |
-| 流量主 | 上线后 | 累计约 500 UV 开通，只开 IAA 不内购 |
+| 开通游戏服务/帧同步 | 待办 | mp 后台能力地图，安卓真机报错时优先查这项 |
+| 流量主 | 上线后 | 累计约 500 UV 开通，只开 IAA |
 
 ---
 
-## 七、冒烟测试
+## 七、敏感信息提醒
 
-```bash
-cd minigame
-node .test/smoke.js
-```
-
-用 Node 模拟 wx 环境，验证模块加载、事件、单人玩法、对局记录、存档 27 项。改动核心逻辑后建议跑一遍。
-
----
-
-## 八、敏感信息提醒
-
-`appid.txt`（在上一级目录）里的 AppID 已填入 `project.config.json`；其中的 **AppSecret 属于敏感信息，未写入任何项目文件**，请勿提交到公开仓库，也不要放进小程序前端代码。
+`appid.txt`（上一级目录）里的 AppID 已填入 `project.config.json`；**AppSecret 属于敏感信息，未写入任何项目文件**，请勿提交到公开仓库，也不要放进小程序前端代码。
