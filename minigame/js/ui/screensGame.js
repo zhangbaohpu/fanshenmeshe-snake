@@ -119,6 +119,26 @@ function renderGame(app) {
   D.mono(app.netMode
     ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
     : '滑动棋盘或点方向键控制', W / 2, padY + 160, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+
+  // 联机诊断条：预览模式没有调试器，把帧通道状态直接画出来，截图即可判断卡在哪一环。
+  if (app.netMode) renderNetDiag(app, W, padY);
+}
+
+/** 诊断状态：ready / startGame / 收到帧数 / 本地步数 / 成员数，定位「不动」卡在哪一环 */
+function renderNetDiag(app, W, padY) {
+  const ls = app.lockstep && typeof app.lockstep.getState === 'function' ? app.lockstep.getState() : null;
+  const step = app.state && typeof app.state.stepCount === 'number' ? app.state.stepCount : 0;
+  const running = app.state && app.state.started && !app.state.paused && !app.state.over;
+  const gs = ls ? (ls.gameStart ? '1' : '0') : '-';
+  const fs = ls ? (ls.frameStart ? '1' : '0') : '-';
+  const rf = ls ? ls.receivedFrames : '-';
+  const mc = ls ? ls.memberCount : '-';
+  const rdy = app.allReady ? '1' : '0';
+  const line = 'NET  ready:' + rdy + '  start:' + gs + '  frame:' + fs +
+    '  recv:' + rf + '  step:' + step + '  mem:' + mc;
+  D.mono(line, W / 2, padY + 178, { size: 8, color: C.muted, align: 'center' });
+  D.mono(running ? '● 对局推进中' : '○ 对局未推进（若长时间不动请把本行截图发给开发者）',
+    W / 2, padY + 190, { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
 function dpadBtn(id, label, x, y, s, dx, dy, accent) {

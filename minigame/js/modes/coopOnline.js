@@ -372,7 +372,7 @@ function createCoopOnline() {
         foods: foods.map((f) => FoodLayout.foodToState(f)),
         score: my.score, level, combo: my.combo, maxCombo: my.maxCombo,
         eaten: my.words.slice(),
-        over, paused, started,
+        over, paused, started, stepCount,
         authoritative: true, mySeat,
         teamScore: stats[0].score + stats[1].score,
         myAlive: !!(players[mySeat] && players[mySeat].alive),
