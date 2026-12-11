@@ -44,6 +44,9 @@ function renderGame(app) {
   // 顶部品牌 + 音效
   D.text('烦什么蛇', 20, 46, { size: 19, weight: '800', color: N.white, glow: C.cyan, blur: 10 });
   D.mono('NEON SNAKE', 20, 60, { size: 7, color: C.muted, letterSpacing: 1.5 });
+  if (app.netMode) {
+    D.button('roomBack', '退出房间', W - 158, 24, 70, 28, { size: 9, radius: 4 });
+  }
   D.button('sound', app.muted ? '♪ OFF' : '♪ ON', W - 82, 24, 62, 28, { size: 9, radius: 4 });
 
   if (app.netMode) {
@@ -85,7 +88,11 @@ function renderGame(app) {
     });
     D.text('PAUSED', W / 2, boardY + 148, { size: 26, weight: '800', color: N.white, align: 'center', glow: C.magenta, blur: 16 });
     D.mono('信 号 已 冻 结', W / 2, boardY + 174, { size: 10, color: C.muted, align: 'center', letterSpacing: 2 });
-    D.button('resume', '继续游戏 →', W / 2 - 76, boardY + 194, 152, 36, { primary: true, size: 12 });
+    if (!app.netMode || app.myRole === 'host') {
+      D.button('resume', '继续游戏 →', W / 2 - 76, boardY + 194, 152, 36, { primary: true, size: 12 });
+    } else {
+      D.mono('等待房主继续', W / 2, boardY + 212, { size: 10, color: C.amber, align: 'center' });
+    }
   }
 
   // 方向键（单手，方向盘布局）
@@ -98,15 +105,20 @@ function renderGame(app) {
   dpadBtn('dirRight', '→', cx + bs / 2 + gap, padY + bs + gap, bs, 1, 0, accent);
   dpadBtn('dirDown', '↓', cx - bs / 2, padY + (bs + gap) * 2, bs, 0, 1, accent);
 
-  D.button('pause', '暂停', 20, padY + 20, 76, 38, { size: 10 });
-  D.button('restart', '重置', W - 96, padY + 20, 76, 38, { size: 10 });
+  // 房主独占开始/暂停/重置；队友只有方向键 + 退出房间
+  if (!app.netMode || app.myRole === 'host') {
+    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, padY + 20, 76, 38, { size: 10 });
+    D.button('restart', '重置', W - 96, padY + 20, 76, 38, { size: 10 });
+  }
 
   // 连击提示
   if (st.combo > 1) {
     D.mono('COMBO x' + st.combo, W - 30, boardY + 24, { size: 12, weight: '800', color: CFG.COLOR.amber, align: 'right', glow: CFG.COLOR.amber, blur: 12 });
   }
 
-  D.mono(app.netMode ? '你只控制自己的蛇 · 指令经房间同步' : '滑动棋盘或点方向键控制', W / 2, padY + 160, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+  D.mono(app.netMode
+    ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
+    : '滑动棋盘或点方向键控制', W / 2, padY + 160, { size: 9, color: CFG.COLOR.muted, align: 'center' });
 }
 
 function dpadBtn(id, label, x, y, s, dx, dy, accent) {
@@ -176,7 +188,9 @@ function renderResult(app) {
     });
 
     D.button('resultCloud', '查看本局词云  ✦', 20, 404, 350, 44, { primary: true, size: 13 });
-    D.button('resultRetry', '再来一局', 20, 456, 350, 42, { size: 12 });
+    if (app.myRole === 'host') D.button('resultRetry', '再来一局', 20, 456, 350, 42, { size: 12 });
+    else D.mono('等待房主发起下一局 · 可点左上角退出房间', D.LOGICAL_W / 2, 476,
+      { size: 10, color: C.muted, align: 'center' });
     D.mono('✓ 个人数据独立存档 · 团队成绩计入组队榜', D.LOGICAL_W / 2, 528,
       { size: 9, color: C.amber, align: 'center' });
     return;
@@ -218,7 +232,9 @@ function renderRoundCloud(app) {
   RB.drawCloud(items, 20, 156, 350, 230, { max: 30, noBg: true, theme: 'dark' });
   // 词条列表
   wordChips(items, 20, 402);
-  D.button('roundRetry', '再来一局', 20, 520, 350, 42, { primary: true, size: 13 });
+  if (!app.netMode || app.myRole === 'host') {
+    D.button('roundRetry', '再来一局', 20, 520, 350, 42, { primary: true, size: 13 });
+  }
   D.button('roundToGlobal', '访问全局词云核心  →', 20, 570, 350, 40, { size: 11 });
 }
 

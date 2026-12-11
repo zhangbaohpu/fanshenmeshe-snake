@@ -125,6 +125,11 @@ const roomFn = sandbox.exports.main;
   ok(hostState.ok && hostState.memberCount === 2, '房主 get 看到 2 名成员（开始按钮可显示）');
   ok(hostState.phase === 'waiting' && hostState.round === 0, '未开局时 phase=waiting / round=0');
 
+  currentOpenid = 'guest-openid';
+  const guestStart = await roomFn({ action: 'start', code: created.code });
+  ok(!guestStart.ok && guestStart.error === 'not_host', '队友调用 start 被云端拒绝（最高权限归房主）');
+  currentOpenid = 'host-openid';
+
   console.log('[2] start 分配回合 + 组队组信息 -> get');
   const started = await roomFn({
     action: 'start', code: created.code,
@@ -181,12 +186,22 @@ const roomFn = sandbox.exports.main;
   // 帧同步核心层：官方 GameServerManager 封装 + 断线重连
   ok(/getGameServerManager/.test(lockstepSrc), '封装 wx.getGameServerManager');
   ok(/onSyncFrame/.test(lockstepSrc) && /uploadFrame/.test(lockstepSrc), '收帧与上传输入');
+  ok(/uploadControl\(code\)/.test(lockstepSrc) && /mySeat !== 0/.test(lockstepSrc),
+     '控制帧发送端限制房主 seat 0');
+  ok(/msg: 'PREPARE'/.test(lockstepSrc) === false && /broadcast\(payload\)/.test(lockstepSrc),
+     'lockstep 提供通用房间广播供握手使用');
   ok(/reconnect/.test(lockstepSrc) && /onDisconnect/.test(lockstepSrc), '支持断线重连补帧');
   ok(/setLogicHandler/.test(lockstepSrc) && /update\(\)/.test(lockstepSrc), '帧缓冲按节奏驱动逻辑');
   // 主循环与唯一通道
   ok(/app\.lockstep\.update\(\)/.test(main), '主循环由帧同步驱动');
-  ok(/broadcastStart\(\)/.test(main), '房主广播 START，两端各自 startGame');
+  ok(/msg: 'PREPARE'/.test(main) && /msg: 'READY'/.test(main) && /msg: 'START'/.test(main),
+    '开局握手 PREPARE -> READY -> START，两端同回合收帧');
   ok(/requireLockstep/.test(main), '双人入口有帧同步守卫');
+  ok(/uploadControl\(Lockstep\.CTRL\.RESET\)/.test(main) && /uploadControl\(code\)/.test(main),
+    '房主暂停/继续/重置走控制帧，两端同帧生效');
+  ok(/app\.myRole !== 'host'/.test(main), 'main 对队友拦截开始/暂停/重置');
+  ok(/function leaveRoom/.test(main) && /app\.lockstep\.leaveRoom\(role\)/.test(main),
+    '房主和队友都能退出房间');
   ok(!/transport/.test(main), 'main 已完全移除降级 transport 开关');
   ok(!/coop_online_legacy/.test(main), 'main 不再注册降级模式');
 
@@ -199,6 +214,8 @@ const roomFn = sandbox.exports.main;
   ok(/groupKey/.test(rankSrc) && /totalGames: _.inc\(1\)/.test(rankSrc), '组队榜按组累计局数');
   ok(/reportedMatches/.test(rankSrc), '同一局重复上报幂等');
   const sg = fs.readFileSync(path.join(ROOT, 'js/ui/screensGame.js'), 'utf8');
+  ok(/app\.myRole === 'host'/.test(sg) && /等待房主继续/.test(sg), '队友游戏页无暂停/重置/继续入口');
+  ok(/D\.button\('roomBack', '退出房间'/.test(sg), '游戏页双方都有退出房间按钮');
   ok(/TEAM SCORE/.test(sg) && /perPlayer/.test(sg), '结算页展示团队总分与各自得分');
   ok(/function renderTeamRank/.test(sg), '组队排行榜页面存在');
   ok(/reportTeamRank/.test(ca) && /getTeamRank/.test(ca), '云适配器提供组队榜接口');

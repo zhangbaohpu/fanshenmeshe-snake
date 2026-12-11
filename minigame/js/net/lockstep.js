@@ -14,6 +14,8 @@
 
 // 方向码：尽量小，方便 MTU
 const ACTION = { NONE: 0, UP: 1, DOWN: 2, LEFT: 3, RIGHT: 4 };
+// 房主控制码：走同一条可靠帧通道，保证两端在同一帧生效（暂停/继续/重置）
+const CTRL = { PAUSE: 101, RESUME: 102, RESET: 103 };
 const DIR_OF = {
   0: { x: 0, y: 0 }, 1: { x: 0, y: -1 }, 2: { x: 0, y: 1 },
   3: { x: -1, y: 0 }, 4: { x: 1, y: 0 }
@@ -53,6 +55,7 @@ function createLockstep() {
   let inited = false;
   let accessInfo = '';
   let selfClientId = 0;
+  let hostClientId = 0;
   let mySeat = 0;
   let roomInfo = null;
   let gameStart = false;
@@ -71,6 +74,7 @@ function createLockstep() {
   let currFrameIndex = 0;
   let svrFrameIndex = 0;
   let hasSetStart = false;
+  let activeRound = 0;      // 当前已 startGame 的回合，避免 START 重复触发
   let logicHandler = null;
 
   let hSyncFrame = null, hRoomInfo = null, hGameStart = null, hGameEnd = null;
@@ -81,7 +85,7 @@ function createLockstep() {
     hSyncFrame = onSyncFrame.bind(null);
     hRoomInfo = (res) => { roomInfo = (res && res.data) || res || null; emit('roomInfo', roomInfo); };
     hGameStart = () => { gameStart = true; emit('gameStart'); };
-    hGameEnd = () => { gameStart = false; frameStart = false; emit('gameEnd'); };
+    hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
     hBroadcast = (res) => { emit('broadcast', res); };
     hLogout = () => { isLogout = true; };
     hDisconnect = (res) => {
@@ -149,7 +153,7 @@ function createLockstep() {
   }
 
   const api = {
-    ACTION, DIR_OF, codeOf,
+    ACTION, CTRL, DIR_OF, codeOf,
     on, off,
     isSupported,
 
@@ -201,6 +205,7 @@ function createLockstep() {
         const data = (res && res.data) || {};
         accessInfo = data.accessInfo || '';
         selfClientId = data.clientId || 0;
+        hostClientId = selfClientId; // 建房者就是帧同步房间 owner
         mySeat = 0; // 房主固定 seat 0
         return { accessInfo, clientId: selfClientId, seat: 0 };
       });
@@ -221,17 +226,20 @@ function createLockstep() {
     resolveSeat() {
       const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
       if (!list.length) return mySeat;
-      const me = list.find((m) => m.clientId === selfClientId) ||
-                 list.find((m) => m && m.clientId === selfClientId);
+      const owner = list.find((m) => m && m.role === 1) || list[0];
+      if (owner && owner.clientId) hostClientId = owner.clientId;
+      const me = list.find((m) => m && m.clientId === selfClientId);
       if (me) {
         // 官方 role：owner=1；房主恒为成员列表首位
         mySeat = (me.role === 1) ? 0 : 1;
       } else {
-        const first = list[0];
-        mySeat = (first && first.clientId === selfClientId) ? 0 : 1;
+        mySeat = (owner && owner.clientId === selfClientId) ? 0 : 1;
       }
       return mySeat;
     },
+
+    getHostClientId() { return hostClientId || selfClientId || 0; },
+    isHost() { return mySeat === 0; },
 
     getRoomInfo() {
       if (!inited) return Promise.resolve(null);
@@ -249,15 +257,25 @@ function createLockstep() {
       return Promise.resolve(server.updateReadyStatus({ accessInfo, isReady: !!isReady }));
     },
 
-    /** 房主广播 START；两端 onBroadcast 收到后各自 startGame（避免只一端开局） */
-    broadcastStart() {
+    /** 房间广播：PREPARE / READY / START 都走官方 broadcastInRoom */
+    broadcast(payload) {
       if (!inited) return Promise.resolve(null);
-      return Promise.resolve(server.broadcastInRoom({ msg: 'START' }));
+      return Promise.resolve(server.broadcastInRoom(payload || {}));
     },
 
-    /** 两端都要调用；startPercent=0 时仅一端调用不会收到帧 */
-    startGame() {
+    broadcastStart(round) {
+      return api.broadcast({ msg: 'START', round: round || 0 });
+    },
+
+    /**
+     * 两端都要调用；startPercent=0 时仅一端调用不会收到帧。
+     * round 相同则幂等，避免 START 广播 + 本地兜底重复重置帧缓冲。
+     */
+    startGame(round) {
       if (!inited) return Promise.resolve(null);
+      const r = Number(round) || 0;
+      if (r && activeRound === r && gameStart) return Promise.resolve(null);
+      activeRound = r;
       gameStart = true;
       frameStart = false;
       frames.length = 0;
@@ -268,18 +286,34 @@ function createLockstep() {
 
     /** 上传一帧输入：actionList = [{p, a}] */
     uploadInput(seat, dirCode) {
-      if (!inited || !gameStart) return;
+      if (!inited || !gameStart) return false;
       try {
         server.uploadFrame({
           actionList: [JSON.stringify({ p: seat, a: dirCode })]
         });
-      } catch (e) { console.warn('[lockstep] uploadFrame failed', e); }
+        return true;
+      } catch (e) { console.warn('[lockstep] uploadFrame failed', e); return false; }
+    },
+
+    /**
+     * 房主控制指令：暂停/继续/重置。
+     * 只有 seat 0（建房者）能发；带 hostClientId，两端在同一帧校验后执行。
+     */
+    uploadControl(code) {
+      if (!inited || !gameStart || mySeat !== 0) return false;
+      try {
+        server.uploadFrame({
+          actionList: [JSON.stringify({ p: 0, id: hostClientId || selfClientId, e: 'CTRL', c: code })]
+        });
+        return true;
+      } catch (e) { console.warn('[lockstep] uploadControl failed', e); return false; }
     },
 
     /** 结束对局 */
     endGame() {
       gameStart = false;
       frameStart = false;
+      activeRound = 0;
       if (!inited) return Promise.resolve(null);
       return Promise.resolve(server.endGame()).catch(() => null);
     },
@@ -326,8 +360,8 @@ function createLockstep() {
 
     getState() {
       return {
-        accessInfo, selfClientId, mySeat, gameStart,
-        frameStart, svrFrameIndex, currFrameIndex,
+        accessInfo, selfClientId, hostClientId, mySeat, gameStart,
+        frameStart, svrFrameIndex, currFrameIndex, activeRound,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
@@ -336,6 +370,7 @@ function createLockstep() {
       frames.length = 0;
       accessInfo = '';
       selfClientId = 0;
+      hostClientId = 0;
       mySeat = 0;
       roomInfo = null;
       gameStart = false;
@@ -347,6 +382,7 @@ function createLockstep() {
       currFrameIndex = 0;
       svrFrameIndex = 0;
       hasSetStart = false;
+      activeRound = 0;
     },
 
     destroy() {
@@ -372,4 +408,4 @@ function createLockstep() {
   return api;
 }
 
-module.exports = { createLockstep, isSupported, ACTION, DIR_OF, codeOf };
+module.exports = { createLockstep, isSupported, ACTION, CTRL, DIR_OF, codeOf };

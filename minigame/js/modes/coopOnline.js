@@ -21,6 +21,9 @@ const { mulberry32, shuffle } = require('../core/prng');
 
 const FOOD_COUNT = 3;
 
+// 与 lockstep.js 的 CTRL 一致。控制帧只在房主 p=0 且 id 匹配时生效。
+const CTRL = { PAUSE: 101, RESUME: 102, RESET: 103 };
+
 // 方向码 <-> 向量，与 lockstep.js 的 ACTION 保持一致
 const DIR_LIST = [
   { x: 0, y: 0 },   // 0 NONE
@@ -62,6 +65,7 @@ function createCoopOnline() {
   let stats = [blankStat(), blankStat()]; // 各自独立的分数/连击/吃词
   let bank = [];        // 本局确定性词池（洗牌后的固定序列）
   let bankPos = 0;      // 下一个要取的词位置
+  let hostClientId = 0; // 帧同步房间 owner 的 clientId，控制帧身份校验
   let rnd = null;       // 摆词位置的确定性随机源
   let foodSeq = 0;
   let stepCount = 0;    // 逻辑步号，连击窗口用它
@@ -229,37 +233,41 @@ function createCoopOnline() {
     });
   }
 
+  /** 按当前 cfg 重新初始化整局；房主 RESET 控制帧两端同帧调用 */
+  function resetRound(config) {
+    cfg = config || {};
+    mySeat = cfg.seat || 0;
+    hostClientId = Number(cfg.hostClientId) || 0;
+    diff = CFG.DIFFICULTY[cfg.difficulty] || CFG.DIFFICULTY[CFG.DEFAULT_DIFFICULTY] || CFG.DIFFICULTY.easy;
+
+    // 确定性起点：同名房间 + 同回合 => 同种子 => 同词池/同摆位
+    const seed = cfg.seed || ((String(cfg.roomId || 'FS') + '#' + (cfg.round || 1)));
+    rnd = mulberry32(seed);
+    bank = shuffle(WORD_BANK, mulberry32(seed));
+    bankPos = 0;
+    foodSeq = 0;
+
+    players = [initialPlayer(0, diff), initialPlayer(1, diff)];
+    stats = [blankStat(), blankStat()];
+    foods = [];
+    stepCount = 0;
+    acc = 0;
+    level = 1;
+    tickMs = diff.tickBase;
+    over = false;
+    paused = false;
+    started = true;
+    endReason = '';
+    myPendingDir = null;
+    for (let i = 0; i < FOOD_COUNT; i++) foods.push(spawnFood());
+  }
+
   return {
     meta: {
       id: 'coop_online', name: '双人组队', minPlayers: 2, maxPlayers: 2, network: 'lockstep'
     },
 
-    init(config) {
-      cfg = config || {};
-      mySeat = cfg.seat || 0;
-      diff = CFG.DIFFICULTY[cfg.difficulty] || CFG.DIFFICULTY[CFG.DEFAULT_DIFFICULTY] || CFG.DIFFICULTY.easy;
-
-      // 确定性起点：同名房间 + 同回合 => 同种子 => 同词池/同摆位
-      const seed = cfg.seed || ((String(cfg.roomId || 'FS') + '#' + (cfg.round || 1)));
-      rnd = mulberry32(seed);
-      bank = shuffle(WORD_BANK, mulberry32(seed));
-      bankPos = 0;
-      foodSeq = 0;
-
-      players = [initialPlayer(0, diff), initialPlayer(1, diff)];
-      stats = [blankStat(), blankStat()];
-      foods = [];
-      stepCount = 0;
-      acc = 0;
-      level = 1;
-      tickMs = diff.tickBase;
-      over = false;
-      paused = false;
-      started = true;
-      endReason = '';
-      myPendingDir = null;
-      for (let i = 0; i < FOOD_COUNT; i++) foods.push(spawnFood());
-    },
+    init(config) { resetRound(config); },
 
     /** 本机方向输入：只记录待上传方向，状态变更等帧同步回灌（严格确定性） */
     onInput(playerId, input) {
@@ -291,23 +299,39 @@ function createCoopOnline() {
      * @param {number} frameMs 每个网络帧的毫秒数（~33ms）
      */
     onFrame(actionList, frameMs) {
-      if (!started || over || paused) return;
-      // 应用本帧所有方向输入（顺序无关：只是覆盖 nextDir）
+      const actions = [];
+      // 先解析成对象：控制帧必须先于方向/步进处理，保证两端同帧生效
       (actionList || []).forEach((raw) => {
         let obj = raw;
         if (typeof raw === 'string') { try { obj = JSON.parse(raw); } catch (e) { return; } }
-        if (!obj || typeof obj.p !== 'number') return;
+        if (obj && typeof obj === 'object') actions.push(obj);
+      });
+
+      let doReset = false;
+      actions.forEach((obj) => {
+        if (obj.e === 'CTRL') {
+          // 最高权限只在房主：p=0 且 clientId 与建房者一致；队友伪造一律丢弃
+          const trusted = obj.p === 0 && hostClientId > 0 && Number(obj.id) === hostClientId;
+          if (!trusted) return;
+          if (obj.c === CTRL.PAUSE) paused = true;
+          else if (obj.c === CTRL.RESUME) paused = false;
+          else if (obj.c === CTRL.RESET) doReset = true;
+          return;
+        }
         const seat = obj.p === 0 ? 0 : 1;
         const code = Number(obj.a) || 0;
-        if (code === 0) return;
+        if (!code || !DIR_LIST[code]) return;
         const d = DIR_LIST[code];
-        if (!d) return;
         const pl = players[seat];
         if (!pl || !pl.alive) return;
         // 防掉头：相对最新待生效方向判断，两端用相同 nextDir 判定，结果一致
         if (d.x === -pl.nextDir.x && d.y === -pl.nextDir.y) return;
         pl.nextDir = { x: d.x, y: d.y };
       });
+
+      // 重置：同种子重新初始化整局，双方在同帧回到起点，余下输入继续按帧推进
+      if (doReset) { resetRound(cfg); return; }
+      if (!started || over || paused) return;
 
       // 帧时间累积 -> 固定步进（两端 tickMs 由相同分数推导，天然一致）
       acc += (typeof frameMs === 'number' ? frameMs : 33);
@@ -370,4 +394,4 @@ function createCoopOnline() {
   };
 }
 
-module.exports = { createCoopOnline };
+module.exports = { createCoopOnline, CTRL };

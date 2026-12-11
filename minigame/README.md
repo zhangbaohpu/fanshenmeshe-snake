@@ -27,8 +27,10 @@
 
 **实时对战走微信官方帧同步服务**（`wx.getGameServerManager` / `GameServerManager`），不是云函数轮询：
 
-- 网络只传**方向输入**（每帧一个极小的 `{p, a}` 指令），不搬蛇的位置、词池、分数
+- 网络只传**方向输入**（每帧 `{p, a}`）和**房主控制帧**（`{p:0,id,e:'CTRL',c}`），不搬蛇的位置、词池、分数
 - 两端用**相同 seed**（`房间短码#回合`）+ **相同确定性逻辑**推进，状态天然一致
+- 开局用 `PREPARE → READY → START` 握手：房主本地起局后等队友就绪，再广播 START，杜绝一端先跑分叉
+- **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
 - 断线自动重连，靠 `maxFrameId` 补帧追平
@@ -76,7 +78,7 @@
 ### 上线前必做
 
 - **公众平台开通「游戏服务 / 帧同步」能力**：若安卓真机报 `getGameServerManager` 相关错误，到 mp 后台能力地图开通（基础库 2.8.0+ 内置，无需额外 SDK）
-- 真机验证必须**两台设备**（模拟器验证不了 UDP 通道）：建房/加房 → 双方点开始 → 两条蛇都实时动、吃词两边同步、不卡
+- 真机验证必须**两台设备**（模拟器验证不了 UDP 通道）：建房/加房 → 房主点开始、队友自动就绪 → 两条蛇都实时动、吃词两边同步、不卡 → 房主暂停/重置两端同时生效、队友无控制入口
 
 ---
 
@@ -101,9 +103,9 @@ minigame/
 │   │   └── adapterInterface.js   存储适配器契约
 │   ├── modes/
 │   │   ├── solo.js               ModePlugin：单人
-│   │   └── coopOnline.js         ModePlugin：联网双人（确定性帧同步）
+│   │   └── coopOnline.js         ModePlugin：联网双人（确定性帧同步 + 房主控制帧）
 │   ├── net/
-│   │   └── lockstep.js           官方帧同步封装
+│   │   └── lockstep.js           官方帧同步封装：PREPARE/READY/START 握手 + 房主控制帧 + 断线重连
 │   ├── adapters/
 │   │   ├── localAdapter.js       本地存档
 │   │   └── cloudAdapter.js       云开发 + 房间接口
@@ -125,10 +127,11 @@ cd minigame
 for f in .test/*.js; do node "$f" || break; done
 ```
 
-22 套测试，重点：
+23 套测试，重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
-- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构断言（51 项）
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言（57 项）
+- `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
 
 ---

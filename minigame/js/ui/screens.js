@@ -278,6 +278,8 @@ function renderRoom(app) {
   } else {
     pulseLabel('等待房主开始游戏···', D.LOGICAL_W / 2, 452, C.amber);
   }
+  D.mono('房主独占：开始 / 暂停 / 重置 · 双方均可退出房间', D.LOGICAL_W / 2, 476,
+    { size: 9, color: C.muted, align: 'center' });
   // 状态刷新：即便 watch 权限异常，也能手动触发云函数轮询
   D.button('roomRefresh', '刷新连接状态', 20, 500, 350, 32, { size: 10, radius: 4 });
   const named = !!(app.roomProfiles && (app.roomProfiles.host || app.roomProfiles.guest) &&
