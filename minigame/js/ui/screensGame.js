@@ -137,8 +137,15 @@ function renderNetDiag(app, W, padY) {
   const line = 'NET  ready:' + rdy + '  start:' + gs + '  frame:' + fs +
     '  recv:' + rf + '  step:' + step + '  mem:' + mc;
   D.mono(line, W / 2, padY + 178, { size: 8, color: C.muted, align: 'center' });
+  const sdkErr = (ls && ls.lockStepError) || '';
+  if (sdkErr) {
+    // SDK 内部错误（如 stopLockStep:fail）直接画出来：这是「一端不动 + 重建报错」
+    // 的直接证据，真机截图即可确认，不再靠猜。
+    D.mono('SDK ERR: ' + sdkErr.slice(0, 34), W / 2, padY + 190,
+      { size: 8, color: C.magenta, align: 'center' });
+  }
   D.mono(running ? '● 对局推进中' : '○ 对局未推进（若长时间不动请把本行截图发给开发者）',
-    W / 2, padY + 190, { size: 8, color: running ? C.green : C.amber, align: 'center' });
+    W / 2, padY + (sdkErr ? 202 : 190), { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
 function dpadBtn(id, label, x, y, s, dx, dy, accent) {

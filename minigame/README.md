@@ -32,6 +32,7 @@
 - 开局按**微信官方 demo 的顺序**：两端各自点「准备」→ 房主看到双方 ready 后点开始 → 广播 `START`（payload 带 `round`，整体透传给对端）→ 两端**立即各自** `startGame()` 收帧
 - **开局帧驱动（房主点开始就要动的根因）**：建房 `startPercent:0`，官方语义是**只要有一个人调用 `startGame` 服务端就下帧**——房主自己调一次即可，不必等队友。房主 `roomStart` 里 `startFramesForRound()`（真正开帧）**排在 START 广播之前**，广播走 fire-and-forget（`Promise.resolve(...).catch`），杜绝真机上 `broadcastInRoom` 延迟/失败时房主开不了帧导致两端都不动。队友收到 START 或轮询兜底（`startRemoteCoop`）也各自开帧，均无云函数往返前置。开局后每秒上传心跳帧维持帧节奏；收到帧超缓冲阈值才 `frameStart=true`，主循环持续消费帧驱动确定性逻辑
 - **准备状态同步**：唯一来源是帧同步房间成员 `memberList.isReady`（官方 `updateReadyStatus` 写入）。`getRoomInfo()` 返回 `{data:{roomInfo}}` 需正确解包；成员按 `role=1 房主 / role=0 队友` 归一为固定顺序，本机 `myReady` 按 `clientId` 判定，避免两端顺序不同导致串位。房间页 600ms 主动回拉 `getRoomInfo()`，不依赖 `onRoomInfoChange` 回调是否及时触发；点准备后延迟 400ms 回拉，防止读到未生效的旧状态
+- **房间生命周期串行（结束/重建不报错的根因）**：`endGame`→`leaveRoom`→`createRoom` 必须经过串行队列 `sdkChain`，上一个 Promise 落地后才发起下一个。微信 SDK 底层 UDP 引擎在 `endGame` 时内部执行 `stopLockStep`，若未完成就离房/重建，会出现 `stopLockStep:fail undefined`（下一局一端画面不动）甚至重建房间直接抛 `Cannot read properties of undefined (reading 'stopLockStep')`。离房不再 fire-and-forget + 立即 `reset()`，入队调用依赖的 `accessInfo` 由队尾清理。同时监听 `onLockStepError`，错误写入 `getState().lockStepError` 并显示在游戏内诊断条
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
@@ -117,7 +118,7 @@ minigame/
 ├── openDataContext/index.js      微信官方好友榜（独立域）
 ├── cloudfunctions/               12 个云函数
 ├── assets/audio/                 BGM 与音效
-└── .test/                        25 套回归测试
+└── .test/                        26 套回归测试
 ```
 
 ---
@@ -129,13 +130,14 @@ cd minigame
 for f in .test/*.js; do node "$f" || break; done
 ```
 
-25 套测试，重点：
+26 套测试，重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
 - `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言（57 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
+- `lifecycle-serial-sim.js` — 房间生命周期串行：endGame→leaveRoom→createRoom 严格有序、stopLockStep 错误监听与暴露、新房清旧错（15 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
 
 ---

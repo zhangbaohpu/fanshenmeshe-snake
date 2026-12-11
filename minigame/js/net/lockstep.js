@@ -79,10 +79,28 @@ function createLockstep() {
   let heartbeatTimer = null; // 开局后持续上传心跳帧，维持服务端帧节奏（对齐官方 demo onGameStart）
   let heartbeatCount = 0;
   let receivedFrames = 0;    // 诊断：累计收到的服务端帧数
+  let lockStepError = '';    // 诊断：SDK 内部帧同步错误（onLockStepError / 生命周期异常）
+
+  /**
+   * 房间生命周期串行队列（关键修复）。
+   * 微信 GameServerManager 底层是一套 UDP 帧同步引擎：endGame 会触发内部的
+   * stopLockStep。若在 stopLockStep 尚未完成时又并发调用 leaveRoom / createRoom，
+   * SDK 内部状态机会错乱——官方社区已知现象是 stopLockStep:fail undefined，
+   * 之后新一局「上传帧要等好几秒才收到帧」（一端画面不动），再重建房间时
+   * 直接抛 Cannot read properties of undefined (reading 'stopLockStep')。
+   * 因此 createRoom / joinRoom / startGame / endGame / leaveRoom 必须严格串行，
+   * 上一个 Promise 落地后才发起下一个。高频的 uploadFrame 不进此队列。
+   */
+  let sdkTail = Promise.resolve();
+  function sdkChain(fn) {
+    const next = sdkTail.then(fn, fn); // 上一步失败也继续，不让队列卡死
+    sdkTail = next.catch(() => {});
+    return next;
+  }
 
   let hSyncFrame = null, hRoomInfo = null, hGameStart = null, hGameEnd = null;
   let hBroadcast = null, hDisconnect = null, hLogout = null;
-  let hNetwork = null, hShow = null;
+  let hNetwork = null, hShow = null, hLockError = null;
 
   /**
    * 统一房间信息解析：官方两种来源结构不同，必须都还原成含 memberList 的裸对象。
@@ -120,6 +138,16 @@ function createLockstep() {
       emit('broadcast', { msg, round, raw: res });
     };
     hLogout = () => { isLogout = true; };
+    hLockError = (res) => {
+      // SDK 内部帧同步错误（如 stopLockStep:fail undefined）。这类错误一旦出现，
+      // 底层 UDP 通道往往已脏，后续新局会卡顿；必须记录并在诊断条暴露。
+      let text = '';
+      if (typeof res === 'string') text = res;
+      else if (res) text = res.errMsg || res.msg || res.message || JSON.stringify(res);
+      lockStepError = String(text || 'lockStepError');
+      console.warn('[lockstep] onLockStepError', lockStepError);
+      emit('lockStepError', lockStepError);
+    };
     hDisconnect = (res) => {
       isDisconnect = true;
       emit('disconnect', res || {});
@@ -134,6 +162,11 @@ function createLockstep() {
       server.onBroadcast(hBroadcast);
       server.onDisconnect(hDisconnect);
       server.onLogout(hLogout);
+      // onLockStepError 在部分低版本基础库不存在，放最后单独兜底，
+      // 避免它缺失导致前面几个监听都没绑上。
+      if (typeof server.onLockStepError === 'function') {
+        server.onLockStepError(hLockError);
+      }
     } catch (e) { console.warn('[lockstep] bind events failed', e); }
   }
 
@@ -250,16 +283,18 @@ function createLockstep() {
     /** 创建房间：返回 accessInfo（交给业务层映射到 5 位短码） */
     createRoom() {
       if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
-      return Promise.resolve(server.createRoom({
+      // 进串行队列：确保上一次 endGame/leaveRoom 的 stopLockStep 已彻底落地。
+      return sdkChain(() => Promise.resolve(server.createRoom({
         maxMemberNum: 2,
         startPercent: 0,
         needUserInfo: true   // 与官方 demo 一致：memberList 带 isReady/role，供双方准备状态判断
-      })).then((res) => {
+      }))).then((res) => {
         const data = (res && res.data) || {};
         accessInfo = data.accessInfo || '';
         selfClientId = data.clientId || 0;
         hostClientId = selfClientId; // 建房者就是帧同步房间 owner
         mySeat = 0; // 房主固定 seat 0
+        lockStepError = ''; // 新房间开始，清掉上一局遗留的 SDK 错误
         return { accessInfo, clientId: selfClientId, seat: 0 };
       });
     },
@@ -267,10 +302,11 @@ function createLockstep() {
     /** 加入房间：accessInfo 由业务层通过 5 位短码从云端换取 */
     joinRoom(code) {
       if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
-      return Promise.resolve(server.joinRoom({ accessInfo: code })).then((res) => {
+      return sdkChain(() => Promise.resolve(server.joinRoom({ accessInfo: code }))).then((res) => {
         const data = (res && res.data) || {};
         accessInfo = code;
         selfClientId = data.clientId || 0;
+        lockStepError = '';
         return { clientId: selfClientId, accessInfo };
       });
     },
@@ -380,7 +416,9 @@ function createLockstep() {
       receivedFrames = 0;
       // 服务端 startGame 失败必须回滚本地标志，否则后续 uploadInput/重置
       // 会被误判为"帧同步未连接"，且幂等守卫不再重试。
-      return Promise.resolve(server.startGame()).then((res) => {
+      // 进串行队列：一般不会与房间生命周期并发，但保证 startGame 不会插在
+      // 上一次 endGame/leaveRoom 中间（真机快速点「开始」时可能发生）。
+      return sdkChain(() => Promise.resolve(server.startGame())).then((res) => {
         startHeartbeat(); // 本地确认已发起，立即开始心跳（onGameStart 事件到达时会幂等复用）
         console.log('[lockstep] startGame ok round=' + r + ' seat=' + mySeat + ' res=' +
           (res && res.errCode !== undefined ? 'errCode=' + res.errCode : 'ok'));
@@ -421,26 +459,50 @@ function createLockstep() {
       } catch (e) { console.warn('[lockstep] uploadControl failed', e); return false; }
     },
 
-    /** 结束对局 */
+    /**
+     * 结束对局（串行）。返回 Promise 供业务层等待内部 stopLockStep 真正落地。
+     * 之前这里是 fire-and-forget：endGame 还没完成就 leaveRoom/createRoom，
+     * 正是 stopLockStep:fail undefined 与「下一局一端不动」的触发条件。
+     */
     endGame() {
       gameStart = false;
       frameStart = false;
       activeRound = 0;
       stopHeartbeat();
       if (!inited) return Promise.resolve(null);
-      return Promise.resolve(server.endGame()).catch(() => null);
+      return sdkChain(() => Promise.resolve(server.endGame())).then((res) => {
+        if (res && res.errCode !== undefined && res.errCode !== 0) {
+          const msg = 'stopLockStep:fail ' + res.errCode;
+          lockStepError = msg;
+          emit('lockStepError', msg);
+        }
+        return res;
+      }).catch((e) => {
+        // 记录但不中断队列：即使 endGame 报错，也要让后续 leaveRoom 把房间清干净
+        const msg = (e && (e.errMsg || e.message)) || String(e);
+        lockStepError = msg;
+        emit('lockStepError', msg);
+        return null;
+      });
     },
 
+    /**
+     * 退出房间（串行，且严格排在 endGame 之后）。
+     * accessInfo 必须在构造参数时同步读取——等待期间业务层可能调用 reset 清空它。
+     */
     leaveRoom(role) {
       if (!inited || !accessInfo) return Promise.resolve(null);
       const fn = role === 'host' ? 'ownerLeaveRoom' : 'memberLeaveRoom';
       const arg = role === 'host'
         ? { accessInfo, assignToMinPosNum: true }
         : { accessInfo };
-      return Promise.resolve(server[fn](arg)).then((res) => {
+      return sdkChain(() => Promise.resolve(server[fn](arg))).then((res) => {
         api.reset();
         return res;
-      }).catch(() => null);
+      }).catch(() => {
+        api.reset(); // 即使 SDK 报错，本地状态也必须清掉，否则下次无法重建
+        return null;
+      });
     },
 
     /** 设置逻辑帧处理器：handler(actionList, frameId) */
@@ -475,6 +537,7 @@ function createLockstep() {
       return {
         accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
+        lockStepError,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
@@ -511,6 +574,7 @@ function createLockstep() {
         if (hBroadcast) server.offBroadcast(hBroadcast);
         if (hDisconnect) server.offDisconnect(hDisconnect);
         if (hLogout) server.offLogout(hLogout);
+        if (hLockError && typeof server.offLockStepError === 'function') server.offLockStepError(hLockError);
       } catch (e) {}
       if (hNetwork && typeof wx.offNetworkStatusChange === 'function') wx.offNetworkStatusChange(hNetwork);
       if (hShow && typeof wx.offShow === 'function') wx.offShow(hShow);

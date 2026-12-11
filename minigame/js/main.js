@@ -160,6 +160,15 @@ async function initLockstep() {
   ls.on('reconnected', () => toast('已重新连接'));
   ls.on('reconnectFail', () => toast('重连失败，请检查网络'));
   ls.on('startFail', () => toast('帧同步启动失败：请确认两端已准备且已开通游戏服务能力'));
+  // SDK 内部帧同步错误（如 stopLockStep:fail）：这类错误一旦出现，底层 UDP 通道
+  // 往往已脏，必须让用户知道，而不是静默进入「一端不动」的死局。
+  ls.on('lockStepError', (msg) => {
+    app.lockstepError = String(msg || '帧同步通道异常');
+    console.warn('[main] lockStepError', app.lockstepError);
+    if (/stoplockstep|undefined|fail/i.test(app.lockstepError)) {
+      toast('帧同步通道异常，请退出本局重建房间');
+    }
+  });
   try {
     await ls.login();
     app.lockstepReady = true;
@@ -753,7 +762,17 @@ async function createRoom() {
     toast('新房间已创建：' + app.roomCode);
   } catch (e) {
     app.roomCreating = false;
-    toast('创建房间失败：' + (e.errMsg || e.message || '未知错误'));
+    const msg = (e && (e.errMsg || e.message)) || String(e);
+    // stopLockStep 相关是微信 SDK 内部状态没清干净的已知错误：底层 UDP 帧通道
+    // 已经脏了，客户端侧无法可靠自修复，明确提示用户重启小游戏，而不是让他
+    // 反复点「创建房间」陷入死循环。
+    if (/stoplockstep|lockstep|undefined/i.test(msg)) {
+      app.lockstepError = msg;
+      toast('帧同步通道异常，请完全退出小游戏后重新进入');
+      console.warn('[main] createRoom SDK 状态异常，建议重启小游戏', e);
+    } else {
+      toast('创建房间失败：' + msg);
+    }
     switchScreen('lobby');
   }
 }
@@ -990,11 +1009,16 @@ function leaveRoom() {
   coopStartingPromise = null;
   app.roomCreating = false;
   if (app.lockstep) {
-    if (app.lockstep.getState().gameStart) app.lockstep.endGame();
-    // 房主/队友都能退出：各自离开帧同步房间 + 云端房间
+    const st = app.lockstep.getState();
     const role = app.myRole === 'host' ? 'host' : 'guest';
-    app.lockstep.leaveRoom(role).catch(() => {});
-    app.lockstep.reset();
+    // 关键：endGame / leaveRoom 内部都进了 SDK 串行队列，这里按「先结束帧同步、
+    // 再离房」顺序入队，就能保证 stopLockStep 落地后才离开房间。
+    // 旧代码是 endGame() 不等待 + leaveRoom() fire-and-forget + 立刻 reset()，
+    // 三个 SDK 调用互相踩踏，正是 stopLockStep:fail undefined 和下一局一端不动的根因。
+    // 绝不能在入队后立刻 reset()——会清掉排队调用依赖的 accessInfo/房间状态。
+    if (st.gameStart) app.lockstep.endGame();
+    if (st.accessInfo) app.lockstep.leaveRoom(role); // 其内部在队尾完成 reset
+    else app.lockstep.reset(); // 无房间可离，直接清本地状态
   }
   lastRoomRound = null;
   lastRoomState = null;
