@@ -1,0 +1,375 @@
+/**
+ * 帧同步核心层（适配烦什么蛇 · CommonJS）
+ *
+ * 参考微信官方 minigame-lockstep-demo 的 gameserver.js，去掉 PIXI/主题依赖，
+ * 只保留房间 + 帧同步 + 断线重连能力。
+ *
+ * 关键约定：
+ * - 服务端只转发操作指令，两端用「相同输入 + 相同 seed + 相同逻辑」推进，
+ *   天然一致，不需要云端仲裁蛇的位置/吃词/得分。
+ * - 每帧 actionList 是字符串数组，元素为 JSON：{"p":seat,"a":dirCode}
+ *   p=0 房主 / 1 队友；a=方向码（见 ACTION）。
+ * - 逻辑帧由本层按官方帧节奏驱动，业务层只实现确定性 step。
+ */
+
+// 方向码：尽量小，方便 MTU
+const ACTION = { NONE: 0, UP: 1, DOWN: 2, LEFT: 3, RIGHT: 4 };
+const DIR_OF = {
+  0: { x: 0, y: 0 }, 1: { x: 0, y: -1 }, 2: { x: 0, y: 1 },
+  3: { x: -1, y: 0 }, 4: { x: 1, y: 0 }
+};
+function codeOf(x, y) {
+  if (x === 0 && y === -1) return ACTION.UP;
+  if (x === 0 && y === 1) return ACTION.DOWN;
+  if (x === -1 && y === 0) return ACTION.LEFT;
+  if (x === 1 && y === 0) return ACTION.RIGHT;
+  return ACTION.NONE;
+}
+
+/** 当前环境是否支持帧同步（鸿蒙 ohos 不支持 LockStep） */
+function isSupported() {
+  return typeof wx !== 'undefined' && typeof wx.getGameServerManager === 'function';
+}
+
+function createLockstep() {
+  const handlers = Object.create(null);
+  function on(evt, fn) {
+    (handlers[evt] || (handlers[evt] = [])).push(fn);
+    return () => off(evt, fn);
+  }
+  function off(evt, fn) {
+    const arr = handlers[evt];
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+  function emit(evt, payload) {
+    const arr = handlers[evt];
+    if (!arr || !arr.length) return;
+    arr.slice().forEach((fn) => { try { fn(payload); } catch (e) { console.error('[lockstep] handler error ' + evt, e); } });
+  }
+
+  let server = null;
+  let inited = false;
+  let accessInfo = '';
+  let selfClientId = 0;
+  let mySeat = 0;
+  let roomInfo = null;
+  let gameStart = false;
+  let frameStart = false;
+  let reconnecting = false;
+  let reconnectMaxFrameId = 0;
+  let isDisconnect = false;
+  let isLogout = false;
+  let isConnected = true;
+
+  // 帧缓冲：与官方一致，先缓存再按节奏消费，抗网络抖动
+  const frames = [];
+  let frameInterval = 34;      // 1000/fps，fps 由 game.json gameTick 决定（33ms≈30fps）
+  let frameJitter = 2;         // 缓冲帧数
+  let startTime = 0;
+  let currFrameIndex = 0;
+  let svrFrameIndex = 0;
+  let hasSetStart = false;
+  let logicHandler = null;
+
+  let hSyncFrame = null, hRoomInfo = null, hGameStart = null, hGameEnd = null;
+  let hBroadcast = null, hDisconnect = null, hLogout = null;
+  let hNetwork = null, hShow = null;
+
+  function bindServerEvents() {
+    hSyncFrame = onSyncFrame.bind(null);
+    hRoomInfo = (res) => { roomInfo = (res && res.data) || res || null; emit('roomInfo', roomInfo); };
+    hGameStart = () => { gameStart = true; emit('gameStart'); };
+    hGameEnd = () => { gameStart = false; frameStart = false; emit('gameEnd'); };
+    hBroadcast = (res) => { emit('broadcast', res); };
+    hLogout = () => { isLogout = true; };
+    hDisconnect = (res) => {
+      isDisconnect = true;
+      emit('disconnect', res || {});
+      // 对局中断线：立即尝试重连，靠 maxFrameId 补帧
+      if (gameStart && res && res.type === 'game') doReconnect();
+    };
+    try {
+      server.onSyncFrame(hSyncFrame);
+      server.onRoomInfoChange(hRoomInfo);
+      server.onGameStart(hGameStart);
+      server.onGameEnd(hGameEnd);
+      server.onBroadcast(hBroadcast);
+      server.onDisconnect(hDisconnect);
+      server.onLogout(hLogout);
+    } catch (e) { console.warn('[lockstep] bind events failed', e); }
+  }
+
+  function onSyncFrame(res) {
+    if (!res) return;
+    svrFrameIndex = res.frameId || 0;
+    frames.push(res);
+    if (frames.length > frameJitter) frameStart = true;
+    if (!hasSetStart) {
+      // 以第一帧为基准建立本地时钟，两端帧号推进完全一致
+      startTime = Date.now() - frameInterval;
+      hasSetStart = true;
+    }
+    if (reconnecting && res.frameId >= reconnectMaxFrameId) {
+      reconnecting = false;
+      startTime = Date.now() - frameInterval * reconnectMaxFrameId;
+      emit('reconnected');
+    }
+  }
+
+  function doReconnect() {
+    if (!server || !accessInfo) return;
+    const task = isLogout
+      ? server.login().then(() => server.reconnect({ accessInfo }))
+      : server.reconnect({ accessInfo });
+    Promise.resolve(task).then((res) => {
+      isDisconnect = false;
+      isLogout = false;
+      reconnectMaxFrameId = (res && res.maxFrameId) || svrFrameIndex;
+      reconnecting = true;
+      emit('reconnecting');
+    }).catch((e) => emit('reconnectFail', e));
+  }
+
+  function bindWxEvents() {
+    if (typeof wx === 'undefined') return;
+    if (typeof wx.onNetworkStatusChange === 'function') {
+      hNetwork = (res) => {
+        const connected = !!(res && res.isConnected);
+        if (connected && !isConnected) doReconnect();
+        isConnected = connected;
+      };
+      wx.onNetworkStatusChange(hNetwork);
+    }
+    if (typeof wx.onShow === 'function') {
+      hShow = () => { if (isDisconnect || isLogout) doReconnect(); };
+      wx.onShow(hShow);
+    }
+  }
+
+  const api = {
+    ACTION, DIR_OF, codeOf,
+    on, off,
+    isSupported,
+
+    init() {
+      if (!isSupported()) {
+        emit('unsupported');
+        return false;
+      }
+      if (inited) return true;
+      try {
+        server = wx.getGameServerManager();
+        bindServerEvents();
+        bindWxEvents();
+        inited = true;
+        return true;
+      } catch (e) {
+        console.warn('[lockstep] init failed', e);
+        emit('unsupported');
+        return false;
+      }
+    },
+
+    isInited() { return inited; },
+
+    /** 登录帧同步服务；失败则业务层应降级到旧同步 */
+    login() {
+      if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
+      return Promise.resolve(server.login()).then((res) => {
+        // 若上次有未结束的对局，给出提示（由业务层决定是否重连）
+        if (typeof server.getLastRoomInfo === 'function') {
+          return Promise.resolve(server.getLastRoomInfo()).then((last) => {
+            const info = last && last.data && last.data.roomInfo;
+            if (info) emit('lastRoom', { roomInfo: info, accessInfo: last.data.accessInfo });
+            return res;
+          }).catch(() => res);
+        }
+        return res;
+      });
+    },
+
+    /** 创建房间：返回 accessInfo（交给业务层映射到 5 位短码） */
+    createRoom() {
+      if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
+      return Promise.resolve(server.createRoom({
+        maxMemberNum: 2,
+        startPercent: 0,
+        needUserInfo: false
+      })).then((res) => {
+        const data = (res && res.data) || {};
+        accessInfo = data.accessInfo || '';
+        selfClientId = data.clientId || 0;
+        mySeat = 0; // 房主固定 seat 0
+        return { accessInfo, clientId: selfClientId, seat: 0 };
+      });
+    },
+
+    /** 加入房间：accessInfo 由业务层通过 5 位短码从云端换取 */
+    joinRoom(code) {
+      if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
+      return Promise.resolve(server.joinRoom({ accessInfo: code })).then((res) => {
+        const data = (res && res.data) || {};
+        accessInfo = code;
+        selfClientId = data.clientId || 0;
+        return { clientId: selfClientId, accessInfo };
+      });
+    },
+
+    /** 根据房间成员判定本机 seat：房主(owner) = 0，加入者 = 1 */
+    resolveSeat() {
+      const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
+      if (!list.length) return mySeat;
+      const me = list.find((m) => m.clientId === selfClientId) ||
+                 list.find((m) => m && m.clientId === selfClientId);
+      if (me) {
+        // 官方 role：owner=1；房主恒为成员列表首位
+        mySeat = (me.role === 1) ? 0 : 1;
+      } else {
+        const first = list[0];
+        mySeat = (first && first.clientId === selfClientId) ? 0 : 1;
+      }
+      return mySeat;
+    },
+
+    getRoomInfo() {
+      if (!inited) return Promise.resolve(null);
+      return Promise.resolve(server.getRoomInfo()).then((res) => {
+        const info = (res && res.data) || res || null;
+        roomInfo = info;
+        emit('roomInfo', info);
+        return info;
+      });
+    },
+
+    /** 两端都需 ready，房主才能开始 */
+    ready(isReady) {
+      if (!inited || !accessInfo) return Promise.resolve(null);
+      return Promise.resolve(server.updateReadyStatus({ accessInfo, isReady: !!isReady }));
+    },
+
+    /** 房主广播 START；两端 onBroadcast 收到后各自 startGame（避免只一端开局） */
+    broadcastStart() {
+      if (!inited) return Promise.resolve(null);
+      return Promise.resolve(server.broadcastInRoom({ msg: 'START' }));
+    },
+
+    /** 两端都要调用；startPercent=0 时仅一端调用不会收到帧 */
+    startGame() {
+      if (!inited) return Promise.resolve(null);
+      gameStart = true;
+      frameStart = false;
+      frames.length = 0;
+      currFrameIndex = 0;
+      hasSetStart = false;
+      return Promise.resolve(server.startGame());
+    },
+
+    /** 上传一帧输入：actionList = [{p, a}] */
+    uploadInput(seat, dirCode) {
+      if (!inited || !gameStart) return;
+      try {
+        server.uploadFrame({
+          actionList: [JSON.stringify({ p: seat, a: dirCode })]
+        });
+      } catch (e) { console.warn('[lockstep] uploadFrame failed', e); }
+    },
+
+    /** 结束对局 */
+    endGame() {
+      gameStart = false;
+      frameStart = false;
+      if (!inited) return Promise.resolve(null);
+      return Promise.resolve(server.endGame()).catch(() => null);
+    },
+
+    leaveRoom(role) {
+      if (!inited || !accessInfo) return Promise.resolve(null);
+      const fn = role === 'host' ? 'ownerLeaveRoom' : 'memberLeaveRoom';
+      const arg = role === 'host'
+        ? { accessInfo, assignToMinPosNum: true }
+        : { accessInfo };
+      return Promise.resolve(server[fn](arg)).then((res) => {
+        api.reset();
+        return res;
+      }).catch(() => null);
+    },
+
+    /** 设置逻辑帧处理器：handler(actionList, frameId) */
+    setLogicHandler(fn) { logicHandler = typeof fn === 'function' ? fn : null; },
+
+    /**
+     * 每帧驱动：按官方节奏消费缓冲帧，帧号两端完全一致。
+     * 业务层在主循环里调用 update(dt)。
+     */
+    update() {
+      if (!frameStart || reconnecting) return;
+      const nowTick = Date.now() - startTime;
+      const preTick = currFrameIndex * frameInterval;
+      if (nowTick - preTick >= frameInterval) {
+        if (frames.length) {
+          const f = frames.shift();
+          currFrameIndex++;
+          if (logicHandler) logicHandler(f.actionList || [], f.frameId || 0);
+        }
+      }
+      // 断线重连后堆积的帧快速追平
+      if (frames.length > frameJitter) {
+        while (frames.length) {
+          const f = frames.shift();
+          currFrameIndex++;
+          if (logicHandler) logicHandler(f.actionList || [], f.frameId || 0);
+        }
+      }
+    },
+
+    getState() {
+      return {
+        accessInfo, selfClientId, mySeat, gameStart,
+        frameStart, svrFrameIndex, currFrameIndex,
+        memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
+      };
+    },
+
+    reset() {
+      frames.length = 0;
+      accessInfo = '';
+      selfClientId = 0;
+      mySeat = 0;
+      roomInfo = null;
+      gameStart = false;
+      frameStart = false;
+      reconnecting = false;
+      isDisconnect = false;
+      isLogout = false;
+      startTime = 0;
+      currFrameIndex = 0;
+      svrFrameIndex = 0;
+      hasSetStart = false;
+    },
+
+    destroy() {
+      // 尽量解绑事件，避免小程序热重载后重复监听
+      try {
+        if (hSyncFrame) server.offSyncFrame(hSyncFrame);
+        if (hRoomInfo) server.offRoomInfoChange(hRoomInfo);
+        if (hGameStart) server.offGameStart(hGameStart);
+        if (hGameEnd) server.offGameEnd(hGameEnd);
+        if (hBroadcast) server.offBroadcast(hBroadcast);
+        if (hDisconnect) server.offDisconnect(hDisconnect);
+        if (hLogout) server.offLogout(hLogout);
+      } catch (e) {}
+      if (hNetwork && typeof wx.offNetworkStatusChange === 'function') wx.offNetworkStatusChange(hNetwork);
+      if (hShow && typeof wx.offShow === 'function') wx.offShow(hShow);
+      logicHandler = null;
+      api.reset();
+      inited = false;
+      server = null;
+    }
+  };
+
+  return api;
+}
+
+module.exports = { createLockstep, isSupported, ACTION, DIR_OF, codeOf };

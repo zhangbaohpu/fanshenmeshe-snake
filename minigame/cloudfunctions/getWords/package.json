@@ -1,0 +1,9 @@
+{
+  "name": "getWords",
+  "version": "1.0.0",
+  "description": "从 word_bank 集合随机抽取本局词池",
+  "main": "index.js",
+  "dependencies": {
+    "wx-server-sdk": "latest"
+  }
+}

@@ -1,0 +1,424 @@
+/**
+ * 游戏与数据类屏幕渲染：game / result / roundCloud / globalCloud / rank / dataCenter
+ */
+
+const CFG = require('../config');
+const D = require('./draw');
+const RB = require('./renderBoard');
+const WordCloud = require('../systems/wordCloud');
+const UserProfile = require('../systems/userProfile');
+
+const C = CFG.COLOR;
+const N = CFG.NEON;
+function ctx() { return D.getCtx(); }
+
+// 排行榜头像图片缓存（key=url，避免每帧重复创建）
+const avatarCache = Object.create(null);
+function rankAvatar(url) {
+  if (!url || typeof wx === 'undefined' || typeof wx.createImage !== 'function') return null;
+  if (avatarCache[url]) return avatarCache[url];
+  const img = wx.createImage();
+  img.onload = () => {};
+  img.onerror = () => { delete avatarCache[url]; };
+  avatarCache[url] = img;
+  img.src = url;
+  return img;
+}
+
+function sectionTitle(tag, title, sub) {
+  D.mono(tag, 22, 62, { size: 9, color: C.magenta, letterSpacing: 2.5 });
+  D.text(title, 20, 94, { size: 22, weight: '800', color: N.white, glow: C.magenta, blur: 10 });
+  if (sub) D.mono(sub, 20, 116, { size: 10, color: C.muted });
+  // 霓虹分隔线
+  ctx().save();
+  ctx().shadowColor = C.magenta; ctx().shadowBlur = 8;
+  ctx().fillStyle = C.magenta; ctx().fillRect(20, 132, 46, 2);
+  ctx().fillStyle = 'rgba(148,163,184,.16)'; ctx().fillRect(70, 132, D.LOGICAL_W - 90, 1);
+  ctx().restore();
+}
+
+function renderGame(app) {
+  const st = app.state;
+  const W = D.LOGICAL_W;
+
+  // 顶部品牌 + 音效
+  D.text('烦什么蛇', 20, 46, { size: 19, weight: '800', color: N.white, glow: C.cyan, blur: 10 });
+  D.mono('NEON SNAKE', 20, 60, { size: 7, color: C.muted, letterSpacing: 1.5 });
+  D.button('sound', app.muted ? '♪ OFF' : '♪ ON', W - 82, 24, 62, 28, { size: 9, radius: 4 });
+
+  if (app.netMode) {
+    const host = app.myRole === 'host';
+    const label = host ? '● 房主 · 青蛇' : '● 队友 · 品红蛇';
+    const color = host ? C.cyan : C.magenta;
+    D.panel(20, 56, W - 40, 34, {
+      fill: host ? 'rgba(34,211,238,.08)' : 'rgba(244,114,182,.08)',
+      stroke: host ? 'rgba(34,211,238,.5)' : 'rgba(244,114,182,.5)',
+      highlight: false
+    });
+    D.mono(label, 32, 73, { size: 10, color, baseline: 'middle' });
+    // 团队总分实时显示（两人之和），自己的分在下方 SCORE 栏
+    D.mono('TEAM', W - 118, 73, { size: 8, color: C.muted, baseline: 'middle', align: 'right' });
+    D.text(String(st.teamScore || 0), W - 34, 73, {
+      size: 17, weight: '800', color: C.amber, align: 'right', baseline: 'middle',
+      glow: C.amber, blur: 8
+    });
+    // 双方分数小标：青=房主，品红=队友
+    const myScore = st.score || 0;
+    const peerScore = typeof st.remoteScore === 'number' ? st.remoteScore : 0;
+    D.mono((host ? '我 ' + myScore + ' / 队友 ' + peerScore : '队友 ' + peerScore + ' / 我 ' + myScore),
+      W / 2, 85, { size: 8, color: C.muted, align: 'center', baseline: 'middle' });
+  }
+
+  RB.drawHud(st.score, app.profile.best, st.level, app.netMode ? 96 : 60);
+
+  const boardY = app.netMode ? 160 : 122;
+  RB.drawBoard(st, app.particles, { x: (W - 320) / 2, y: boardY });
+
+  // 暂停遮罩
+  if (st.paused) {
+    const c = ctx();
+    c.fillStyle = 'rgba(4,6,14,.92)';
+    c.fillRect((W - 320) / 2, boardY, 320, 320);
+    D.panel(W / 2 - 96, boardY + 104, 192, 132, {
+      fill: 'rgba(13,20,36,.96)', stroke: 'rgba(244,114,182,.5)',
+      glow: 'rgba(244,114,182,.25)', glowBlur: 26, highlight: false
+    });
+    D.text('PAUSED', W / 2, boardY + 148, { size: 26, weight: '800', color: N.white, align: 'center', glow: C.magenta, blur: 16 });
+    D.mono('信 号 已 冻 结', W / 2, boardY + 174, { size: 10, color: C.muted, align: 'center', letterSpacing: 2 });
+    D.button('resume', '继续游戏 →', W / 2 - 76, boardY + 194, 152, 36, { primary: true, size: 12 });
+  }
+
+  // 方向键（单手，方向盘布局）
+  const padY = boardY + 336;
+  const cx = W / 2;
+  const bs = 46, gap = 4;
+  const accent = app.netMode && app.myRole === 'guest' ? CFG.COLOR.magenta : CFG.COLOR.cyan;
+  dpadBtn('dirUp', '↑', cx - bs / 2, padY, bs, 0, -1, accent);
+  dpadBtn('dirLeft', '←', cx - bs / 2 - bs - gap, padY + bs + gap, bs, -1, 0, accent);
+  dpadBtn('dirRight', '→', cx + bs / 2 + gap, padY + bs + gap, bs, 1, 0, accent);
+  dpadBtn('dirDown', '↓', cx - bs / 2, padY + (bs + gap) * 2, bs, 0, 1, accent);
+
+  D.button('pause', '暂停', 20, padY + 20, 76, 38, { size: 10 });
+  D.button('restart', '重置', W - 96, padY + 20, 76, 38, { size: 10 });
+
+  // 连击提示
+  if (st.combo > 1) {
+    D.mono('COMBO x' + st.combo, W - 30, boardY + 24, { size: 12, weight: '800', color: CFG.COLOR.amber, align: 'right', glow: CFG.COLOR.amber, blur: 12 });
+  }
+
+  D.mono(app.netMode ? '你只控制自己的蛇 · 指令经房间同步' : '滑动棋盘或点方向键控制', W / 2, padY + 160, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+}
+
+function dpadBtn(id, label, x, y, s, dx, dy, accent) {
+  const c = ctx();
+  // 玻璃渐变底 + 霓虹描边 + 内发光
+  const g = c.createLinearGradient(x, y, x, y + s);
+  g.addColorStop(0, 'rgba(34,211,238,.14)');
+  g.addColorStop(1, 'rgba(9,14,26,.96)');
+  c.save();
+  c.fillStyle = g;
+  D.rr(x, y, s, s, 7); c.fill();
+  c.strokeStyle = accent; c.lineWidth = 1.2;
+  c.shadowColor = accent; c.shadowBlur = 10;
+  D.rr(x, y, s, s, 7); c.stroke();
+  c.restore();
+  D.text(label, x + s / 2, y + s / 2 + 1, { size: 19, weight: '700', color: accent, align: 'center', baseline: 'middle', glow: accent, blur: 8 });
+  D.hit(id, x, y, s, s, { x: dx, y: dy });
+}
+
+function renderResult(app) {
+  D.backButton('resultBack', '返回主菜单');
+  const isTeam = !!(app.lastRecord && app.lastRecord.modeId === 'coop_online');
+  sectionTitle('SESSION CLOSED // 任务结束', isTeam ? '组队结算' : '本局数据');
+  const r = app.lastRecord || { score: 0, maxCombo: 0, words: [] };
+
+  if (isTeam) {
+    // 团队总分：两人得分之和，云端权威实时结算
+    D.panel(20, 148, 350, 78, {
+      fill: 'rgba(34,211,238,.08)', stroke: 'rgba(34,211,238,.45)', glowBlur: 16
+    });
+    D.mono('TEAM SCORE // 团队总分', 36, 172, { size: 9, color: C.muted, letterSpacing: 1 });
+    D.text(String(r.teamScore || 0), 195, 208, {
+      size: 32, weight: '800', color: C.cyan, align: 'center', baseline: 'middle',
+      glow: C.cyan, blur: 14
+    });
+
+    // 各自独立得分：谁吃了哪些词、连击多少，都是自己的
+    const pp = Array.isArray(r.perPlayer) ? r.perPlayer : [];
+    ['host', 'guest'].forEach((role, i) => {
+      const p = pp.find((x) => x.role === role) || {};
+      const x = 20 + i * 178;
+      const color = i === 0 ? C.cyan : C.magenta;
+      const me = app.myRole === role;
+      const rp = app.roomProfiles && app.roomProfiles[role];
+      const nm = (rp && rp.nickName) || (me ? '我' : '队友');
+      D.panel(x, 238, 172, 88, { stroke: 'rgba(148,163,184,.24)' });
+      D.text(String(nm).slice(0, 6), x + 12, 258, { size: 11, color, baseline: 'middle' });
+      D.text(String(p.score || 0), x + 86, 290, {
+        size: 26, weight: '800', color, align: 'center', baseline: 'middle', glow: color, blur: 10
+      });
+      D.mono((me ? '我 · ' : '') + (p.alive === false ? '已淘汰' : '存活'),
+        x + 86, 313, { size: 8, color: C.muted, align: 'center' });
+    });
+
+    const small = [
+      ['BEST', String(app.profile.best || 0), C.amber],
+      ['COMBO', 'x' + r.maxCombo, C.magenta],
+      ['WORDS', String((r.words || []).length), C.lime]
+    ];
+    small.forEach((c, i) => {
+      const x = 20 + i * 118;
+      D.panel(x, 338, 112, 54, { fill: 'rgba(13,20,36,.9)', stroke: 'rgba(34,211,238,.2)' });
+      D.text(c[1], x + 56, 362, {
+        size: 18, weight: '800', color: c[2], align: 'center', glow: c[2], blur: 8
+      });
+      D.mono(c[0], x + 56, 381, { size: 8, color: C.muted, align: 'center' });
+    });
+
+    D.button('resultCloud', '查看本局词云  ✦', 20, 404, 350, 44, { primary: true, size: 13 });
+    D.button('resultRetry', '再来一局', 20, 456, 350, 42, { size: 12 });
+    D.mono('✓ 个人数据独立存档 · 团队成绩计入组队榜', D.LOGICAL_W / 2, 528,
+      { size: 9, color: C.amber, align: 'center' });
+    return;
+  }
+
+  const cells = [
+    ['SCORE', String(r.score), CFG.COLOR.cyan],
+    ['BEST', String(app.profile.best || 0), CFG.COLOR.amber],
+    ['MAX COMBO', 'x' + r.maxCombo, CFG.COLOR.magenta],
+    ['WORDS', String((r.words || []).length), CFG.COLOR.lime]
+  ];
+  cells.forEach((c, i) => {
+    const col = i % 2, row = Math.floor(i / 2);
+    const x = 20 + col * 178, y = 150 + row * 92;
+    D.panel(x, y, 170, 82, {
+      stroke: 'rgba(34,211,238,.3)', glow: 'rgba(34,211,238,.1)', glowBlur: 16
+    });
+    // 顶部色条
+    ctx().save();
+    ctx().shadowColor = c[2]; ctx().shadowBlur = 8;
+    ctx().fillStyle = c[2]; ctx().fillRect(x + 12, y, 40, 2);
+    ctx().restore();
+    D.text(c[1], x + 85, y + 46, { size: 27, weight: '800', color: c[2], align: 'center', glow: c[2], blur: 12 });
+    D.mono(c[0], x + 85, y + 68, { size: 9, color: C.muted, align: 'center', letterSpacing: 1 });
+  });
+
+  D.button('resultCloud', '查看本局词云  ✦', 20, 350, 350, 46, { primary: true, size: 13 });
+  D.button('resultRetry', '再来一局', 20, 408, 350, 42, { size: 12 });
+  D.mono('✓ 本局数据已写入存档', D.LOGICAL_W / 2, 482, { size: 10, color: C.amber, align: 'center' });
+}
+
+function renderRoundCloud(app) {
+  D.backButton('roundCloudBack', '返回主菜单');
+  sectionTitle('ROUND DATA // 本局词云', '本局词云');
+  const r = app.lastRecord || { words: [], score: 0 };
+  const items = WordCloud.fromWords(r.words);
+  D.mono('CAPTURED ' + (r.words || []).length + ' // ' + items.length + ' 种文字 // SCORE ' + r.score, 20, 138, { size: 10, color: CFG.COLOR.muted });
+  D.panel(20, 156, 350, 230, { fill: N.bgDeep, stroke: 'rgba(34,211,238,.28)', glow: 'rgba(34,211,238,.1)', glowBlur: 18, highlight: false });
+  RB.drawCloud(items, 20, 156, 350, 230, { max: 30, noBg: true, theme: 'dark' });
+  // 词条列表
+  wordChips(items, 20, 402);
+  D.button('roundRetry', '再来一局', 20, 520, 350, 42, { primary: true, size: 13 });
+  D.button('roundToGlobal', '访问全局词云核心  →', 20, 570, 350, 40, { size: 11 });
+}
+
+function renderGlobalCloud(app) {
+  D.backButton('globalCloudBack', '返回主菜单');
+  sectionTitle('DATA CORE // 全局词云', '全局词云核心');
+  const items = app.globalCloud || [];
+  let total = 0; items.forEach((it) => { total += it.count; });
+  D.mono('TOTAL ' + total + ' // ' + items.length + ' 种文字 // 已存档', 20, 138, { size: 10, color: CFG.COLOR.muted });
+  D.panel(20, 156, 350, 230, { fill: N.bgDeep, stroke: 'rgba(34,211,238,.28)', glow: 'rgba(34,211,238,.1)', glowBlur: 18, highlight: false });
+  RB.drawCloud(items, 20, 156, 350, 230, { max: 30, noBg: true, theme: 'dark' });
+  wordChips(items, 20, 402);
+  D.button('globalShare', '生成分享图  ↗', 20, 520, 350, 42, { primary: true, size: 13 });
+}
+
+function wordChips(items, x, y) {
+  if (!items.length) {
+    D.mono('NO DATA // 暂无文字记录', x, y + 16, { size: 10, color: CFG.COLOR.muted });
+    return;
+  }
+  let px = x, py = y;
+  items.slice(0, 20).forEach((it) => {
+    const label = it.text + ' ×' + it.count;
+    const cw = label.length * 7 + 16;
+    if (px + cw > D.LOGICAL_W - 20) { px = x; py += 26; }
+    if (py > y + 78) return;
+    D.panel(px, py, cw, 22, { fill: 'rgba(34,211,238,.07)', stroke: 'rgba(34,211,238,.22)', cut: 3 });
+    D.mono(label, px + cw / 2, py + 15, { size: 9, color: CFG.COLOR.cyan, align: 'center' });
+    px += cw + 6;
+  });
+}
+
+function renderRank(app) {
+  D.backButton('rankBack', '返回主菜单');
+  const cloudOn = !!(app.cloudReady && app.dataSource === 'cloud');
+  sectionTitle('SIGNAL // 全局榜', '玩家信号榜',
+    cloudOn ? '真实玩家数据 · 云端实时同步' : '本地模式 · 尚未连接云端');
+
+  const list = (app.rankList || []).slice();
+  const myProfile = UserProfile.getProfile();
+  const myBest = app.profile.best || 0;
+  const hasData = list.length > 0;
+
+  D.panel(20, 156, 350, hasData ? 420 : 210, {
+    fill: '#080D18', stroke: 'rgba(34,211,238,.25)'
+  });
+
+  if (!hasData) {
+    D.mono('[ 暂无云端排行数据 ]', D.LOGICAL_W / 2, 250, { size: 12, color: C.muted, align: 'center' });
+    D.mono(cloudOn ? '完成一局后自动上榜' : '连接云端并授权头像后显示',
+      D.LOGICAL_W / 2, 282, { size: 10, color: C.muted, align: 'center' });
+    return;
+  }
+
+  const rowH = Math.min(48, 400 / list.length);
+  list.forEach((r, i) => {
+    const y = 170 + i * rowH;
+    if (y + rowH > 570) return;
+    const isMe = !!(myProfile && r.nickName && r.nickName === myProfile.nickName);
+    const rankColor = i < 3 ? C.amber : C.muted;
+
+    // 名次
+    D.mono(String(i + 1), 36, y + rowH / 2, { size: 13, color: rankColor, baseline: 'middle' });
+
+    // 头像（圆形裁剪），无头像用昵称首字
+    const cx = 70, cy = y + rowH / 2, ar = 15;
+    const c = ctx();
+    const img = rankAvatar(r.avatarUrl);
+    c.save();
+    c.beginPath(); c.arc(cx, cy, ar, 0, Math.PI * 2); c.clip();
+    if (img) {
+      try { c.drawImage(img, cx - ar, cy - ar, ar * 2, ar * 2); }
+      catch (e) { /* 图片未加载完，下一帧再画 */ }
+    } else {
+      c.fillStyle = 'rgba(34,211,238,.14)'; c.fillRect(cx - ar, cy - ar, ar * 2, ar * 2);
+      D.text((r.nickName || '?').slice(0, 1), cx, cy + 1,
+        { size: 14, color: C.cyan, align: 'center', baseline: 'middle' });
+    }
+    c.restore();
+    c.save(); c.beginPath(); c.arc(cx, cy, ar, 0, Math.PI * 2);
+    c.strokeStyle = isMe ? C.amber : 'rgba(34,211,238,.5)'; c.lineWidth = 1.5; c.stroke(); c.restore();
+
+    // 昵称（我是你时高亮）+ 局数
+    const name = (r.nickName || '匿名玩家').slice(0, 8);
+    D.text(name, 94, y + rowH / 2 - 6,
+      { size: 12, color: isMe ? C.amber : C.text, baseline: 'middle' });
+    D.mono('总局 ' + (r.totalGames || 0), 94, y + rowH / 2 + 9,
+      { size: 8, color: C.muted, baseline: 'middle' });
+
+    // 分数
+    D.mono(String(r.best), 358, y + rowH / 2,
+      { size: 13, color: isMe ? C.amber : (i < 3 ? C.amber : C.cyan), align: 'right', baseline: 'middle' });
+
+    // 分隔线
+    if (i < list.length - 1) D.rect(32, y + rowH - 1, 326, 1, 'rgba(148,163,184,.08)');
+  });
+
+  // 底部：我的最高分（未上榜时也提示）
+  D.mono('我的最高分 ' + myBest, D.LOGICAL_W / 2, 590,
+    { size: 10, color: C.muted, align: 'center' });
+}
+
+/** 组队排行榜：组内成员相同即同一组；一个用户可属不同组；同组可反复开局累计 */
+function renderTeamRank(app) {
+  D.backButton('teamRankBack', '返回主菜单');
+  const cloudOn = !!(app.cloudReady && app.dataSource === 'cloud');
+  sectionTitle('SQUAD SIGNAL // 组队榜', '组队排行榜',
+    cloudOn ? '同一组成员累计 · 同组可反复开局' : '本地模式 · 尚未连接云端');
+
+  const list = (app.teamRankList || []).slice();
+  if (!list.length) {
+    D.panel(20, 156, 350, 210, { fill: '#080D18', stroke: 'rgba(34,211,238,.25)' });
+    D.mono('[ 暂无组队排行数据 ]', D.LOGICAL_W / 2, 250,
+      { size: 12, color: C.muted, align: 'center' });
+    D.mono(cloudOn ? '完成一局组队后自动上榜' : '连接云端并组队玩一局后显示',
+      D.LOGICAL_W / 2, 282, { size: 10, color: C.muted, align: 'center' });
+    return;
+  }
+
+  const rowH = Math.min(58, 410 / list.length);
+  list.forEach((g, i) => {
+    const y = 170 + i * rowH;
+    if (y + rowH > 570) return;
+    const rankColor = i < 3 ? C.amber : C.muted;
+    D.mono(String(i + 1), 34, y + rowH / 2, { size: 13, color: rankColor, baseline: 'middle' });
+
+    const profs = Array.isArray(g.profiles) ? g.profiles.slice(0, 2) : [];
+    profs.forEach((p, j) => {
+      const cx = 72 + j * 34, cy = y + rowH / 2, ar = 13;
+      const c = ctx();
+      const img = rankAvatar(p.avatarUrl);
+      c.save(); c.beginPath(); c.arc(cx, cy, ar, 0, Math.PI * 2); c.clip();
+      if (img) {
+        try { c.drawImage(img, cx - ar, cy - ar, ar * 2, ar * 2); } catch (e) { /* 下一帧再画 */ }
+      } else {
+        c.fillStyle = 'rgba(34,211,238,.14)'; c.fillRect(cx - ar, cy - ar, ar * 2, ar * 2);
+        D.text((p.nickName || '?').slice(0, 1), cx, cy + 1,
+          { size: 12, color: C.cyan, align: 'center', baseline: 'middle' });
+      }
+      c.restore();
+      c.save(); c.beginPath(); c.arc(cx, cy, ar, 0, Math.PI * 2);
+      c.strokeStyle = j === 0 ? C.cyan : C.magenta; c.lineWidth = 1.2; c.stroke(); c.restore();
+    });
+
+    const names = profs.map((p) => (p.nickName || '匿名').slice(0, 5)).join(' + ');
+    D.text(names, 144, y + rowH / 2 - 8, { size: 11, color: C.text, baseline: 'middle' });
+    D.mono('总局 ' + (g.totalGames || 0) + ' · 单局最高 ' + (g.bestScore || 0),
+      144, y + rowH / 2 + 10, { size: 8, color: C.muted, baseline: 'middle' });
+    D.mono(String(g.totalScore || 0), 358, y + rowH / 2, {
+      size: 14, color: i < 3 ? C.amber : C.cyan, align: 'right', baseline: 'middle'
+    });
+    if (i < list.length - 1) D.rect(32, y + rowH - 1, 326, 1, 'rgba(148,163,184,.08)');
+  });
+
+  D.mono('组内成员相同即为同一组 · 一个人可以有多个组', D.LOGICAL_W / 2, 590,
+    { size: 9, color: C.muted, align: 'center' });
+}
+
+function renderDataCenter(app) {
+  D.backButton('dataCenterBack', '返回主菜单');
+  const cloudOn = !!(app.cloudReady && app.dataSource === 'cloud');
+  const sub = cloudOn
+    ? 'CLOUD SYNC · 云端已连接，数据实时同步'
+    : (app.cloudReady ? '云端读取失败 · 当前显示本地存档' : 'OFFLINE · 本地存档，未连接云端');
+  sectionTitle('DATA VAULT // ' + (cloudOn ? 'CLOUD' : 'LOCAL'), '数据中心', sub);
+  const p = app.profile;
+  const stats = [
+    ['总局数', String(p.totalGames || 0), CFG.COLOR.cyan],
+    ['累计得分', String(p.totalScore || 0), CFG.COLOR.amber],
+    ['累计吞字', String(p.totalWords || 0), CFG.COLOR.magenta],
+    ['历史最高', String(p.best || 0), CFG.COLOR.lime]
+  ];
+  stats.forEach((s, i) => {
+    const col = i % 2, row = Math.floor(i / 2);
+    const x = 20 + col * 178, y = 150 + row * 76;
+    D.panel(x, y, 170, 66, { fill: 'rgba(13,20,36,.9)', stroke: 'rgba(34,211,238,.25)' });
+    D.text(s[1], x + 85, y + 34, { size: 20, weight: '800', color: s[2], align: 'center', glow: s[2], blur: 10 });
+    D.mono(s[0], x + 85, y + 54, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+  });
+
+  D.mono('最近对局（最多 50 局）', 20, 322, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  const recs = (app.myRecords || []).slice(0, 4);
+  if (!recs.length) {
+    D.mono('NO LOG // 完成一局后自动记录', 20, 360, { size: 10, color: CFG.COLOR.muted });
+  } else {
+    recs.forEach((r, i) => {
+      const y = 340 + i * 52;
+      D.panel(20, y, 350, 46, { fill: 'rgba(13,20,36,.8)', stroke: 'rgba(34,211,238,.22)', cut: 6 });
+      D.mono((r.mode === 'coop_online' ? '联网双人' : '单人') + ' · ' + (r.duration || 0) + 's', 32, y + 19, { size: 9, color: CFG.COLOR.muted });
+      D.text(String(r.score) + ' 分', 358, y + 19, { size: 13, weight: '700', color: CFG.COLOR.cyan, align: 'right' });
+      D.mono((r.words || []).slice(0, 10).join(' '), 32, y + 37, { size: 9, color: CFG.COLOR.muted });
+    });
+  }
+
+  D.mono('存档管理', 20, 566, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  D.button('dcExport', '导出备份', 20, 578, 108, 38, { size: 10 });
+  D.button('dcImport', '导入备份', 136, 578, 108, 38, { size: 10 });
+  D.button('dcClear', '清空存档', 252, 578, 118, 38, { size: 10, magenta: true });
+}
+
+module.exports = {
+  renderGame, renderResult, renderRoundCloud, renderGlobalCloud, renderRank, renderTeamRank, renderDataCenter
+};

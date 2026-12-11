@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>烦什么 · 纯阅读版原型</title>
+<style>
+:root{
+  --bg:#F7F3EC; --paper:#FFFFFF; --ink:#3A3530; --ink2:#8A8178;
+  --line:#E8E0D4; --accent:#C97B5A; --accent-soft:#F6E7DF;
+  --gold:#B08A4A; --gold-soft:#F5EEDD; --green:#6E8F6E; --green-soft:#E9F0E8;
+  --red:#B5625B; --red-soft:#F7E8E6;
+  --shadow:0 2px 14px rgba(90,70,40,.07);
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#E9E5DE;color:var(--ink);display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+.stage{display:flex;flex-direction:column;align-items:center;gap:14px}
+.stage-note{font-size:12px;color:#7A7268;text-align:center;max-width:420px;line-height:1.7}
+.phone{width:390px;height:844px;background:var(--bg);border:9px solid #2D2B29;border-radius:44px;box-shadow:0 24px 70px rgba(0,0,0,.22);overflow:hidden;display:flex;flex-direction:column;position:relative}
+.statusbar{height:34px;flex:0 0 34px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;font-size:12px;font-weight:600;color:var(--ink);background:var(--bg)}
+.statusbar .sb-right{display:flex;align-items:center;gap:5px}
+.sb-icon{display:inline-block;width:14px;height:9px;border:1.5px solid var(--ink);border-radius:2px;position:relative}
+.sb-icon:after{content:"";position:absolute;right:-4px;top:2px;width:2px;height:3px;background:var(--ink);border-radius:0 2px 2px 0}
+.sb-battery{width:18px;height:9px;border:1.5px solid var(--ink);border-radius:2px;padding:1px}
+.sb-battery i{display:block;height:100%;background:var(--ink);border-radius:1px;width:75%}
+.app{flex:1;overflow-y:auto;overflow-x:hidden;position:relative;scrollbar-width:none}
+.app::-webkit-scrollbar{display:none}
+.view{display:none;min-height:100%;padding-bottom:24px}
+.view.active{display:block}
+
+/* 首页 - 安静阅读 */
+.home-head{padding:16px 22px 12px;background:var(--bg)}
+.brand{font-family:"Songti SC","SimSun",serif;font-size:30px;font-weight:600;letter-spacing:2px;color:var(--ink);line-height:1.2}
+.slogan{font-size:12px;color:var(--ink2);margin-top:5px;letter-spacing:.5px}
+.notice{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--green);background:var(--green-soft);border-radius:8px;padding:7px 10px;margin-top:12px;line-height:1.5}
+.notice-dot{width:6px;height:6px;border-radius:50%;background:var(--green);flex:0 0 6px}
+.tabs{display:flex;gap:22px;margin-top:14px;border-bottom:1px solid var(--line)}
+.tab{padding:9px 0 10px;font-size:14px;color:var(--ink2);position:relative;cursor:pointer;white-space:nowrap}
+.tab.on{color:var(--ink);font-weight:600}
+.tab.on:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent);border-radius:2px}
+.list{padding:6px 16px}
+.day-label{font-size:12px;color:var(--ink2);padding:14px 6px 8px;display:flex;align-items:center;gap:8px}
+.day-label:before{content:"";width:5px;height:5px;border-radius:50%;background:var(--accent)}
+.day-label:after{content:"";flex:1;height:1px;background:var(--line)}
+.card{background:var(--paper);border-radius:14px;padding:15px 16px;margin-bottom:11px;box-shadow:var(--shadow);cursor:pointer;border:1px solid rgba(232,224,212,.6)}
+.card:active{transform:scale(.995)}
+.card-top{display:flex;align-items:center;gap:9px;margin-bottom:9px}
+.avatar{width:30px;height:30px;border-radius:50%;flex:0 0 30px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#fff;font-weight:600;background:var(--accent)}
+.author{font-size:13px;font-weight:600;color:var(--ink)}
+.time{font-size:11px;color:var(--ink2);margin-left:auto}
+.feather{font-size:10px;color:var(--gold);background:var(--gold-soft);padding:2px 7px;border-radius:10px}
+.card-text{font-size:13.5px;line-height:1.75;color:var(--ink);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.tags{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.tag{font-size:11px;color:var(--accent);background:var(--accent-soft);padding:3px 9px;border-radius:12px}
+.empty{text-align:center;color:var(--ink2);font-size:13px;padding:50px 20px;line-height:1.8}
+.mood-filter{display:flex;flex-wrap:wrap;gap:8px;padding:14px 6px 4px}
+.mood-chip{font-size:12px;padding:7px 13px;border-radius:16px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);cursor:pointer}
+.mood-chip.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+
+/* 详情页 - 纯阅读 */
+.detail-page{padding:0 20px 30px}
+.page-bar{display:flex;align-items:center;justify-content:space-between;padding:16px 0 12px}
+.page-bar h2{font-family:"Songti SC","SimSun",serif;font-size:19px;font-weight:600}
+.icon-btn{width:30px;height:30px;border-radius:50%;border:1px solid var(--line);background:var(--paper);color:var(--ink2);font-size:17px;cursor:pointer;display:flex;align-items:center;justify-content:center;line-height:1}
+.detail-card{background:var(--paper);border-radius:16px;padding:20px;margin-top:4px;box-shadow:var(--shadow)}
+.detail-author{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.detail-author .avatar{width:36px;height:36px;flex-basis:36px;font-size:14px}
+.detail-author .nm{font-size:14px;font-weight:600}
+.detail-author .tm{font-size:11px;color:var(--ink2);margin-top:2px}
+.detail-text{font-size:15px;line-height:1.95;white-space:pre-wrap;color:var(--ink)}
+.detail-tags{margin-top:16px}
+.read-end{text-align:center;font-size:12px;color:var(--ink2);padding:24px 0 10px;letter-spacing:2px}
+.read-end:before,.read-end:after{content:"—";margin:0 10px;color:var(--line)}
+.goto-write{margin-top:14px;width:100%;padding:12px;border:1px dashed var(--accent);background:var(--accent-soft);color:var(--accent);border-radius:12px;font-size:13px;cursor:pointer}
+
+/* 我的日记 - 本地私密 */
+.diary-page{padding:0 20px 24px}
+.privacy-banner{background:var(--green-soft);border:1px solid #D7E4D5;border-radius:14px;padding:14px 16px;margin:6px 0 18px;display:flex;gap:10px;align-items:flex-start}
+.privacy-icon{width:28px;height:28px;border-radius:50%;background:var(--green);color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;flex:0 0 28px}
+.privacy-banner b{display:block;font-size:13px;color:var(--green);margin-bottom:4px}
+.privacy-banner p{font-size:11px;color:var(--green);line-height:1.65;opacity:.9}
+.stats{display:flex;background:var(--paper);border-radius:14px;padding:16px 0;margin-bottom:18px;box-shadow:var(--shadow)}
+.stat{flex:1;text-align:center;border-right:1px solid var(--line)}
+.stat:last-child{border:none}
+.stat b{display:block;font-size:20px;color:var(--accent);font-weight:600}
+.stat span{font-size:11px;color:var(--ink2)}
+.section-head{font-size:14px;font-weight:600;margin:20px 0 12px;display:flex;align-items:center;justify-content:space-between}
+.section-head small{font-size:11px;color:var(--ink2);font-weight:400}
+.mini-card{background:var(--paper);border-radius:12px;padding:14px;margin-bottom:9px;box-shadow:var(--shadow);cursor:pointer}
+.mini-card .mt{font-size:13px;line-height:1.7;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.mini-card .mb{font-size:11px;color:var(--ink2);margin-top:8px;display:flex;gap:10px;align-items:center}
+.mini-card .del{margin-left:auto;color:var(--red);font-size:11px;border:none;background:none;cursor:pointer;padding:2px 4px}
+.big-write{width:100%;padding:13px;border:none;border-radius:12px;background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:6px}
+.admin-entry{margin-top:26px;background:var(--gold-soft);border:1px dashed var(--gold);border-radius:12px;padding:13px;text-align:center;font-size:11px;color:var(--gold);cursor:pointer;line-height:1.6}
+.admin-entry b{display:block;font-size:12px;margin-bottom:3px}
+
+/* 写日记 - 仅本地 */
+.write-page{padding:0 20px 24px}
+.write-hint{font-size:12px;color:var(--green);background:var(--green-soft);border-radius:10px;padding:10px 12px;margin:4px 0 14px;line-height:1.6}
+.write-area{width:100%;min-height:260px;border:1px solid var(--line);border-radius:14px;background:var(--paper);padding:15px;font-size:14px;line-height:1.8;color:var(--ink);resize:none;outline:none;font-family:inherit}
+.write-area:focus{border-color:var(--accent)}
+.write-area::placeholder{color:#B8B0A6}
+.word-count{text-align:right;font-size:11px;color:var(--ink2);margin:6px 2px 18px}
+.section-t{font-size:13px;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:7px}
+.section-t:before{content:"";width:3px;height:13px;background:var(--accent);border-radius:2px}
+.mood-grid{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:26px}
+.mood{font-size:12px;padding:7px 13px;border-radius:16px;border:1px solid var(--line);background:var(--paper);color:var(--ink2);cursor:pointer;user-select:none}
+.mood.sel{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+.publish-btn{width:100%;padding:13px;border:none;border-radius:12px;background:var(--accent);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+.publish-btn:active{opacity:.85}
+.publish-btn:disabled{background:#D8D2C8;cursor:not-allowed}
+.tip-line{font-size:11px;color:var(--ink2);text-align:center;margin-top:10px;line-height:1.6}
+
+/* 编辑后台 */
+.admin-page{padding:0 18px 24px}
+.admin-head{display:flex;align-items:center;justify-content:space-between;padding:16px 0 12px}
+.admin-head h2{font-family:"Songti SC","SimSun",serif;font-size:19px}
+.admin-tag{font-size:10px;background:var(--gold-soft);color:var(--gold);padding:3px 8px;border-radius:10px}
+.admin-warn{font-size:11px;color:var(--gold);background:var(--gold-soft);border-radius:10px;padding:10px 12px;line-height:1.6;margin-bottom:14px}
+.admin-tabs{display:flex;gap:6px;background:#EFE9DE;padding:4px;border-radius:10px;margin-bottom:16px}
+.admin-tab{flex:1;text-align:center;padding:7px 0;font-size:12px;border-radius:7px;color:var(--ink2);cursor:pointer}
+.admin-tab.on{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.review-item{background:var(--paper);border-radius:12px;padding:14px;margin-bottom:10px;box-shadow:var(--shadow)}
+.review-item .rt{font-size:12px;color:var(--ink2);margin-bottom:7px;display:flex;justify-content:space-between}
+.review-item .rc{font-size:13px;line-height:1.7;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.review-btns{display:flex;gap:8px;margin-top:12px}
+.btn-sm{flex:1;padding:8px;border-radius:8px;font-size:12px;cursor:pointer;border:1px solid var(--line);background:var(--bg);color:var(--ink2)}
+.btn-sm.ok{background:var(--green);color:#fff;border-color:var(--green)}
+.btn-sm.no{color:var(--red);border-color:var(--red)}
+.btn-sm.feat{background:var(--gold);color:#fff;border-color:var(--gold)}
+.btn-sm.unfeat{color:var(--gold);border-color:var(--gold)}
+.collect-form{background:var(--paper);border-radius:14px;padding:16px;box-shadow:var(--shadow)}
+.collect-form textarea{width:100%;min-height:140px;border:1px solid var(--line);border-radius:10px;padding:12px;font-size:13px;line-height:1.7;resize:none;outline:none;font-family:inherit}
+.collect-form input[type=text]{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;outline:none;margin-top:10px;font-family:inherit}
+.collect-form .lbl{font-size:12px;color:var(--ink2);margin:12px 0 7px}
+.dash-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.dash-card{background:var(--paper);border-radius:12px;padding:16px;box-shadow:var(--shadow)}
+.dash-card b{display:block;font-size:26px;color:var(--accent);font-weight:600;line-height:1.2}
+.dash-card span{font-size:11px;color:var(--ink2)}
+.dash-note{background:var(--green-soft);border-radius:12px;padding:14px;font-size:11px;color:var(--green);line-height:1.7;margin-top:12px}
+
+/* 通用 */
+.tabbar{height:62px;flex:0 0 62px;background:var(--paper);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-around;position:relative;z-index:5;padding-bottom:4px}
+.tabbar.hide{display:none}
+.tb-item{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;color:var(--ink2);cursor:pointer;width:78px}
+.tb-item.on{color:var(--accent)}
+.tb-item svg{width:22px;height:22px}
+.tb-write{width:50px;height:50px;border-radius:50%;background:var(--accent);box-shadow:0 4px 12px rgba(201,123,90,.32);display:flex;align-items:center;justify-content:center;margin-top:-24px;cursor:pointer}
+.tb-write svg{width:24px;height:24px;fill:#fff}
+.toast{position:absolute;top:50px;left:50%;transform:translateX(-50%) translateY(-10px);background:rgba(58,53,48,.92);color:#fff;font-size:12px;padding:9px 16px;border-radius:20px;opacity:0;transition:.25s;z-index:20;pointer-events:none;white-space:nowrap}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.modal{position:absolute;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:30}
+.modal.show{display:flex}
+.modal-box{background:var(--paper);border-radius:16px;padding:22px;width:300px;max-height:70%;overflow-y:auto}
+.modal-box h3{font-family:"Songti SC","SimSun",serif;font-size:17px;margin-bottom:12px}
+.modal-box .mt{font-size:13px;line-height:1.85;white-space:pre-wrap;color:var(--ink)}
+.modal-box .mb{font-size:11px;color:var(--ink2);margin-top:12px}
+.modal-box .row{display:flex;gap:8px;margin-top:18px}
+.modal-box .row button{flex:1;padding:10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);font-size:13px;cursor:pointer}
+.modal-box .row button.danger{color:var(--red);border-color:var(--red)}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="phone">
+    <div class="statusbar"><span>9:41</span><span class="sb-right"><i class="sb-icon"></i><span style="font-size:11px">5G</span><span class="sb-battery"><i></i></span></span></div>
+    <div class="app" id="app">
+
+      <!-- 首页：安静阅读 -->
+      <section class="view active" id="view-home">
+        <div class="home-head">
+          <div class="brand">烦什么</div>
+          <div class="slogan">一本持续更新的故事日记 · 安静地读，认真地记</div>
+          <div class="notice"><span class="notice-dot"></span>本页内容由编辑整理发布，仅供阅读</div>
+          <div class="tabs">
+            <div class="tab on" data-tab="featured" onclick="setTab('featured')">今日精选</div>
+            <div class="tab" data-tab="latest" onclick="setTab('latest')">最新故事</div>
+            <div class="tab" data-tab="mood" onclick="setTab('mood')">按心情翻</div>
+          </div>
+        </div>
+        <div class="list" id="storyList"></div>
+      </section>
+
+      <!-- 故事详情：纯阅读 -->
+      <section class="view" id="view-detail">
+        <div class="detail-page">
+          <div class="page-bar"><button class="icon-btn" onclick="switchView('home')">←</button><h2 style="font-size:15px">读一则故事</h2><span style="width:30px"></span></div>
+          <div id="detailContent"></div>
+        </div>
+      </section>
+
+      <!-- 我的日记：本地私密 -->
+      <section class="view" id="view-diary">
+        <div class="diary-page">
+          <div class="privacy-banner">
+            <div class="privacy-icon">🔒</div>
+            <div><b>只属于你的私密日记</b><p>写下的内容仅保存在这台设备的浏览器里，不上传、不公开、别人看不到。清除浏览器数据会一并删除。</p></div>
+          </div>
+          <div class="stats">
+            <div class="stat"><b id="statCount">0</b><span>已写下</span></div>
+            <div class="stat"><b id="statMood">0</b><span>心情记录</span></div>
+            <div class="stat"><b>∞</b><span>只你可见</span></div>
+          </div>
+          <div class="section-head">我的日记 <small id="diaryCountLabel"></small></div>
+          <div id="myDiaryList"></div>
+          <button class="big-write" onclick="switchView('write')">+ 写一篇日记</button>
+          <div class="admin-entry" onclick="switchView('admin')"><b>编辑内容管理入口</b>仅开发者使用 · 正式部署时应放在独立网页后台</div>
+        </div>
+      </section>
+
+      <!-- 写日记：仅本地 -->
+      <section class="view" id="view-write">
+        <div class="write-page">
+          <div class="page-bar"><h2>写日记</h2><button class="icon-btn" onclick="switchView('diary')">×</button></div>
+          <div class="write-hint">🔒 仅保存在你的设备，不上传、不公开、无互动</div>
+          <textarea class="write-area" id="writeText" placeholder="今天，有什么想记下来的？\n不用修饰，写给自己看就好。" oninput="updateWordCount()"></textarea>
+          <div class="word-count" id="wordCount">0 / 2000</div>
+          <div class="section-t">选个心情（可选）</div>
+          <div class="mood-grid" id="moodGrid"></div>
+          <button class="publish-btn" id="saveBtn" onclick="saveDiary()">保存到我的设备</button>
+          <div class="tip-line">这段文字不会离开你的设备，也不会出现在任何公共页面</div>
+        </div>
+      </section>
+
+      <!-- 编辑内容管理 -->
+      <section class="view" id="view-admin">
+        <div class="admin-page">
+          <div class="admin-head"><button class="icon-btn" onclick="switchView('diary')">←</button><h2>编辑内容管理</h2><span class="admin-tag">演示入口</span></div>
+          <div class="admin-warn">实际部署时，这里应是独立的网页后台，不放进小程序内；小程序端只展示编辑发布后的内容。</div>
+          <div class="admin-tabs">
+            <div class="admin-tab on" data-a="manage" onclick="setAdminTab('manage')">内容管理</div>
+            <div class="admin-tab" data-a="create" onclick="setAdminTab('create')">录入新故事</div>
+            <div class="admin-tab" data-a="data" onclick="setAdminTab('data')">概览</div>
+          </div>
+          <div id="adminContent"></div>
+        </div>
+      </section>
+
+    </div>
+
+    <nav class="tabbar" id="tabbar">
+      <div class="tb-item on" id="tb-home" onclick="switchView('home')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg><span>读故事</span>
+      </div>
+      <div class="tb-write" onclick="switchView('write')"><svg viewBox="0 0 24 24"><path d="M19 3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14zm-7 4v10M8 12h10" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"/></svg></div>
+      <div class="tb-item" id="tb-diary" onclick="switchView('diary')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3h12a2 2 0 0 1 2 2v16l-4-2-4 2-4-2-4 2V5a2 2 0 0 1 2-2z"/><path d="M8 8h8M8 12h6"/></svg><span>我的日记</span>
+      </div>
+    </nav>
+
+    <div class="toast" id="toast"></div>
+    <div class="modal" id="diaryModal">
+      <div class="modal-box">
+        <h3 id="modalTitle">我的日记</h3>
+        <div class="mt" id="modalText"></div>
+        <div class="mb" id="modalMeta"></div>
+        <div class="row"><button onclick="closeModal()">关闭</button><button class="danger" id="modalDel" onclick="deleteFromModal()">删除</button></div>
+      </div>
+    </div>
+  </div>
+  <div class="stage-note">纯阅读版：公共区只有「编辑发布的故事」和「读」；用户写的日记只存本地，不上传不互动。<br>点「我的日记 → 编辑内容管理」可录入故事、设为精选，看它出现在首页。</div>
+</div>
+
+<script>
+const MOODS=['开心','治愈','日常','吐槽','职场','深夜','灵感','恋爱','困惑','emo'];
+const TODAY='2026-12-09', YESTERDAY='2026-12-08';
+const KEY='fanshenme_readonly_v1';
+
+const seedStories=[
+ {id:'s1',author:'编辑整理 · 读者来信',content:'连续加班第三周。今天同事默默在我桌上放了杯奶茶，没留名字。\n这个世界上还是有好人的，我要把这件事记下来。下次我也悄悄给谁一杯。',tags:['职场','治愈'],time:TODAY+'T18:20',featured:true},
+ {id:'s2',author:'编辑整理 · 匿名故事',content:'今天下班路上，看到一个大叔在地铁口卖烤红薯。突然想起小时候，我爸也是这样在校门口等我，手里总攥着一个热乎的。\n鼻子一酸。原来有些味道，真的能穿过二十年的时间。',tags:['日常','治愈'],time:TODAY+'T17:05',featured:true},
+ {id:'s3',author:'编辑整理 · 读者来信',content:'每周三都特别难熬，像一周中间的一道坎。\n今天决定提前给自己买个冰淇淋，果然快乐了。有时候解决烦恼的方法就是这么简单粗暴。',tags:['吐槽','开心'],time:TODAY+'T15:40',featured:false},
+ {id:'s4',author:'编辑整理 · 匿名故事',content:'凌晨三点睡不着，想起五年前那个夏天。\n那时候觉得一切都会好起来，现在也是这么觉得的——只是语气没那么笃定了。但没关系，还是这么觉得的。',tags:['深夜','日常'],time:TODAY+'T03:12',featured:true},
+ {id:'s5',author:'编辑整理 · 读者来信',content:'搬家第五次，终于学会不带走没用的东西了。\n但那张2019年的电影票根还是留着。有些东西没用，但它证明那天的快乐是真的。',tags:['日常','治愈'],time:YESTERDAY+'T22:10',featured:false},
+ {id:'s6',author:'编辑整理 · 读者来信',content:'今天老板说「这个方案很有想法」，然后让我重做十遍。\n想法是有了，命没了。',tags:['职场','吐槽'],time:YESTERDAY+'T20:30',featured:true},
+ {id:'s7',author:'编辑整理 · 匿名故事',content:'今天被夸了，说我写的字好看。开心了一整天。\n原来这么小的事就能让人高兴，那我要多夸夸别人。',tags:['开心','日常'],time:YESTERDAY+'T19:15',featured:false},
+ {id:'s8',author:'编辑整理 · 读者来信',content:'养的绿萝快死了，我每天跟它说「你要活下去啊」。\n今天发现它冒了一片新叶子。我不知道是话起作用了，还是它本来就想活。反正我们都挺高兴的。',tags:['治愈','日常'],time:YESTERDAY+'T14:00',featured:false}
+];
+
+function load(){try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(s&&s.stories)return s}catch(e){}return null}
+let state=load()||{stories:JSON.parse(JSON.stringify(seedStories)),myDiaries:[],tab:'featured',mood:null,view:'home',detailId:null,adminTab:'manage',writeTags:[]};
+function save(){localStorage.setItem(KEY,JSON.stringify(state))}
+function $(id){return document.getElementById(id)}
+function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function timeLabel(t){const day=t.slice(0,10),hh=t.slice(11,16);if(day===TODAY)return '今天 '+hh;if(day===YESTERDAY)return '昨天 '+hh;return day.slice(5)+' '+hh}
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2000)}
+
+function switchView(v){state.view=v;document.querySelectorAll('.view').forEach(x=>x.classList.remove('active'));$('view-'+v).classList.add('active');$('tabbar').classList.toggle('hide',v==='write'||v==='detail'||v==='admin');$('tb-home').classList.toggle('on',v==='home'||v==='detail');$('tb-diary').classList.toggle('on',v==='diary');$('app').scrollTop=0;if(v==='home')renderHome();if(v==='detail')renderDetail();if(v==='diary')renderDiary();if(v==='write')renderWrite();if(v==='admin')renderAdmin();save()}
+
+/* 首页阅读 */
+function setTab(t){state.tab=t;state.mood=null;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x.dataset.tab===t));renderHome();save()}
+function setMood(m){state.mood=state.mood===m?null:m;renderHome();save()}
+function getList(){let arr=state.stories.slice();if(state.tab==='featured')arr=arr.filter(d=>d.featured);if(state.tab==='latest')arr=arr.sort((a,b)=>b.time.localeCompare(a.time));if(state.tab==='mood'){if(state.mood)arr=arr.filter(d=>d.tags.includes(state.mood))}return arr}
+function renderHome(){const arr=getList();const box=$('storyList');let h='';if(state.tab==='mood'){h='<div class="mood-filter">'+MOODS.map(m=>`<span class="mood-chip ${state.mood===m?'on':''}" onclick="setMood('${m}')">${m}</span>`).join('')+'</div>'}if(!arr.length){box.innerHTML=h+'<div class="empty">'+(state.tab==='mood'?state.mood?'这个心情下还没有故事':'选一个心情开始翻':'这里还空空的')+'</div>';return}let last='';arr.forEach(d=>{const day=d.time.slice(0,10);if(state.tab!=='featured'&&day!==last){last=day;h+=`<div class="day-label">${day===TODAY?'今天':day===YESTERDAY?'昨天':day}</div>`}h+=`<div class="card" onclick="openDetail('${d.id}')"><div class="card-top"><div class="avatar">烦</div><span class="author">${esc(d.author)}</span>${d.featured?'<span class="feather">今日精选</span>':''}<span class="time">${timeLabel(d.time)}</span></div><div class="card-text">${esc(d.content)}</div><div class="tags">${d.tags.map(t=>`<span class="tag">#${esc(t)}</span>`).join('')}</div></div>`});box.innerHTML=h}
+
+/* 详情：只读 */
+function openDetail(id){state.detailId=id;switchView('detail')}
+function renderDetail(){const d=state.stories.find(x=>x.id===state.detailId);if(!d){$('detailContent').innerHTML='<div class="empty">故事不存在</div>';return}$('detailContent').innerHTML=`<div class="detail-card"><div class="detail-author"><div class="avatar">烦</div><div><div class="nm">${esc(d.author)}</div><div class="tm">${timeLabel(d.time)}</div></div></div><div class="detail-text">${esc(d.content)}</div><div class="detail-tags"><div class="tags">${d.tags.map(t=>`<span class="tag">#${esc(t)}</span>`).join('')}</div></div></div><div class="read-end">读完了</div><button class="goto-write" onclick="switchView('write')">写下一篇属于你的日记（只存本地）</button>`}
+
+/* 我的日记：本地 */
+function renderDiary(){const arr=state.myDiaries.slice().sort((a,b)=>b.time.localeCompare(a.time));$('statCount').textContent=arr.length;$('statMood').textContent=arr.filter(d=>d.tags.length).length;$('diaryCountLabel').textContent=arr.length?'共 '+arr.length+' 篇':'';const box=$('myDiaryList');if(!arr.length){box.innerHTML='<div class="empty">还没有写下日记<br>点下面按钮，写下第一篇</div>';return}box.innerHTML=arr.map(d=>`<div class="mini-card" onclick="openMyDiary('${d.id}')"><div class="mt">${esc(d.content)}</div><div class="mb"><span>${timeLabel(d.time)}</span>${d.tags.map(t=>`<span class="tag">#${esc(t)}</span>`).join('')}<button class="del" onclick="event.stopPropagation();deleteDiary('${d.id}')">删除</button></div></div>`).join('')}
+function openMyDiary(id){const d=state.myDiaries.find(x=>x.id===id);if(!d)return;$('modalTitle').textContent='我的日记';$('modalText').textContent=d.content;$('modalMeta').textContent=timeLabel(d.time)+(d.tags.length?' · '+d.tags.map(t=>'#'+t).join(' '):'')+' · 仅保存在本机';$('modalDel').onclick=()=>{deleteDiary(id);closeModal()};$('diaryModal').classList.add('show')}
+function closeModal(){$('diaryModal').classList.remove('show')}
+function deleteDiary(id){state.myDiaries=state.myDiaries.filter(x=>x.id!==id);save();renderDiary();toast('已删除这篇日记')}
+function deleteFromModal(){}
+
+/* 写日记：仅本地 */
+function renderWrite(){const g=$('moodGrid');g.innerHTML=MOODS.map(m=>`<div class="mood ${state.writeTags.includes(m)?'sel':''}" onclick="toggleMood('${m}')">${m}</div>`).join('');updateWordCount()}
+function toggleMood(m){const i=state.writeTags.indexOf(m);if(i>=0)state.writeTags.splice(i,1);else{if(state.writeTags.length>=2){toast('最多选 2 个心情');return}state.writeTags.push(m)}renderWrite();save()}
+function updateWordCount(){const n=$('writeText').value.length;$('wordCount').textContent=n+' / 2000';$('wordCount').style.color=n>2000?'var(--red)':'';$('saveBtn').disabled=n===0||n>2000}
+function saveDiary(){const txt=$('writeText').value.trim();if(!txt||txt.length>2000){toast('正文需在 1–2000 字之间');return}state.myDiaries.unshift({id:'m'+Date.now(),content:txt,tags:state.writeTags.slice(),time:new Date().toISOString().slice(0,16)});$('writeText').value='';state.writeTags=[];save();toast('已保存到你的设备，别人看不到');setTimeout(()=>switchView('diary'),600)}
+
+/* 编辑后台 */
+function setAdminTab(t){state.adminTab=t;document.querySelectorAll('.admin-tab').forEach(x=>x.classList.toggle('on',x.dataset.a===t));renderAdmin();save()}
+function renderAdmin(){const box=$('adminContent'),t=state.adminTab;
+if(t==='manage'){const arr=state.stories.slice().sort((a,b)=>b.time.localeCompare(a.time));box.innerHTML=arr.length?arr.map(d=>`<div class="review-item"><div class="rt"><span>${timeLabel(d.time)}</span><span>${d.featured?'已精选':'普通'}</span></div><div class="rc">${esc(d.content)}</div><div class="tags">${d.tags.map(x=>`<span class="tag">#${esc(x)}</span>`).join('')}</div><div class="review-btns"><button class="btn-sm ${d.featured?'unfeat':'feat'}" onclick="toggleFeature('${d.id}')">${d.featured?'取消精选':'设为今日精选'}</button><button class="btn-sm no" onclick="deleteStory('${d.id}')">删除</button></div></div>`).join(''):'<div class="empty">还没有故事<br>去「录入新故事」添加一篇</div>'}
+else if(t==='create'){box.innerHTML=`<div class="collect-form"><div class="section-t">录入一则新故事</div><textarea id="newContent" placeholder="把整理好的故事粘贴到这里…"></textarea><div class="lbl">来源署名</div><input type="text" id="newAuthor" placeholder="比如：读者来信、编辑整理"><div class="lbl">心情标签（用空格分开，最多 2 个）</div><input type="text" id="newTags" placeholder="比如：治愈 日常"><div class="review-btns"><button class="btn-sm feat" onclick="addStory()">发布到「最新故事」</button></div><div class="tip-line" style="margin-top:14px">发布后 readers 可在首页读到，你再手动设为精选</div></div>`}
+else{const featured=state.stories.filter(d=>d.featured).length;const tags=[...new Set(state.stories.flatMap(d=>d.tags))];box.innerHTML=`<div class="dash-grid"><div class="dash-card"><b>${state.stories.length}</b><span>已发布故事</span></div><div class="dash-card"><b>${featured}</b><span>今日精选</span></div><div class="dash-card"><b>${tags.length}</b><span>心情分类</span></div><div class="dash-card"><b>${state.myDiaries.length}</b><span>本机日记数量</span></div></div><div class="dash-note">合规要点：公共区内容全部由你（编辑）录入，用户不能发布、不能评论、不能点赞分享；用户写的日记只存本地设备，不上传服务器。这样个人主体小程序可以避开 UGC 类目限制。</div>`}}
+function toggleFeature(id){const d=state.stories.find(x=>x.id===id);d.featured=!d.featured;save();renderAdmin();toast(d.featured?'已设为今日精选':'已取消精选')}
+function deleteStory(id){state.stories=state.stories.filter(x=>x.id!==id);save();renderAdmin();toast('已删除这则故事')}
+function addStory(){const c=$('newContent').value.trim();if(!c){toast('请先填入故事内容');return}const author=$('newAuthor').value.trim()||'编辑整理';const tags=$('newTags').value.trim().split(/\s+/).filter(Boolean).slice(0,2);state.stories.unshift({id:'s'+Date.now(),author,content:c,tags:tags.length?tags:['日常'],time:new Date().toISOString().slice(0,16),featured:false});save();toast('已发布到「最新故事」');setAdminTab('manage')}
+
+renderHome();
+</script>
+</body>
+</html>

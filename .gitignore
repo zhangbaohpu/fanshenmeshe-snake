@@ -1,0 +1,30 @@
+# Dependencies & build
+node_modules/
+miniprogram_npm/
+dist/
+build/
+
+# WeChat DevTools private/local config
+project.private.config.json
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Test artifacts
+.coverage/
+
+# Large design drafts: temporary size-comparison exports.
+# Keep official avatar deliverables (*-512.png) in version control.
+T版头像-尺寸对比.png
+T新版头像-尺寸对比.png
+烦什么蛇-头像-FS.png
+烦什么蛇-头像-FST.png
+烦什么蛇-头像-T.png
+烦什么蛇-头像-T大.png
+烦什么蛇-头像-T新.png
+烦什么蛇-头像.png

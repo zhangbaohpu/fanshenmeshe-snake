@@ -1,0 +1,2 @@
+<canvas type="2d" id="game" class="game-canvas"
+  bindtouchstart="onTouchStart" bindtouchmove="onTouchMove" bindtouchend="onTouchEnd"></canvas>

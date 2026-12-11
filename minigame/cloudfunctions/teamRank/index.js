@@ -1,0 +1,115 @@
+/**
+ * 云函数 teamRank：组队排行榜
+ *
+ * 规则：
+ * - 组标识 groupKey = 成员 openid 排序后拼接，由 room 云函数在开局时生成，前端不可伪造。
+ * - 同一组成员（无论用哪个房间号、玩多少次）累计到同一条组队记录。
+ * - 一个用户可以属于不同组；同组可以反复开局，totalGames 累加。
+ * - 一局只计一次：matchId = 房间号#回合，先到先得，两人重复上报幂等。
+ * - 只返回展示字段，不返回 openid。
+ */
+const cloud = require('wx-server-sdk');
+cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
+const db = cloud.database();
+const _ = db.command;
+
+const TEAM = 'team_groups';
+const MAX_MATCHES = 200;
+
+function cleanProfile(p) {
+  p = p || {};
+  let nickName = typeof p.nickName === 'string'
+    ? p.nickName.replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, 20) : '';
+  let avatarUrl = typeof p.avatarUrl === 'string' ? p.avatarUrl.trim().slice(0, 500) : '';
+  if (avatarUrl && !/^https:\/\//.test(avatarUrl)) avatarUrl = '';
+  return { nickName, avatarUrl };
+}
+
+exports.main = async (event, context) => {
+  const { OPENID } = cloud.getWXContext();
+  const action = event.action || 'list';
+
+  if (action === 'report') {
+    if (!OPENID) return { ok: false, error: 'no openid' };
+    const groupKey = typeof event.groupKey === 'string'
+      ? event.groupKey.slice(0, 200) : '';
+    const members = Array.isArray(event.groupMembers)
+      ? event.groupMembers.slice(0, 10).filter((x) => typeof x === 'string') : [];
+    const matchId = typeof event.matchId === 'string'
+      ? event.matchId.slice(0, 80) : '';
+    const teamScore = Math.max(0, Number(event.teamScore) || 0);
+    if (!groupKey || members.length < 2 || members.indexOf(OPENID) < 0) {
+      return { ok: false, error: 'invalid_group' };
+    }
+    if (!matchId) return { ok: false, error: 'invalid_match' };
+
+    const now = Date.now();
+    const found = await db.collection(TEAM).where({ groupKey }).get();
+    const profiles = {};
+    const raw = event.memberProfiles || {};
+    members.forEach((m) => { profiles[m] = cleanProfile(raw[m]); });
+    if (event.profile) profiles[OPENID] = cleanProfile(event.profile);
+
+    if (found.data && found.data.length) {
+      const doc = found.data[0];
+      const reported = Array.isArray(doc.reportedMatches) ? doc.reportedMatches : [];
+      if (reported.indexOf(matchId) >= 0) {
+        return { ok: true, counted: false, totalScore: doc.totalScore || 0 };
+      }
+      // 先取旧值：下面的 _.inc 会原地改 doc，回包必须基于旧值算，否则会多加一次
+      const oldScore = Number(doc.totalScore) || 0;
+      const patch = {
+        totalScore: _.inc(teamScore),
+        totalGames: _.inc(1),
+        bestScore: Math.max(Number(doc.bestScore) || 0, teamScore),
+        reportedMatches: _.push([matchId]),
+        updatedAt: now
+      };
+      Object.keys(profiles).forEach((m) => {
+        if (profiles[m].nickName || profiles[m].avatarUrl) {
+          patch['profiles.' + m] = profiles[m];
+        }
+      });
+      await db.collection(TEAM).doc(doc._id).update({ data: patch });
+      return { ok: true, counted: true, totalScore: oldScore + teamScore };
+    }
+
+    await db.collection(TEAM).add({
+      data: {
+        groupKey,
+        members: members.slice().sort(),
+        profiles,
+        totalScore: teamScore,
+        totalGames: 1,
+        bestScore: teamScore,
+        reportedMatches: [matchId],
+        createdAt: now,
+        updatedAt: now
+      }
+    });
+    return { ok: true, counted: true, totalScore: teamScore };
+  }
+
+  // list：按累计总分排序，只给展示字段
+  const limit = Math.max(1, Math.min(50, Number(event.limit) || 20));
+  const res = await db.collection(TEAM).limit(100).get();
+  const list = (res.data || [])
+    .map((g) => ({
+      groupKey: g.groupKey || '',
+      totalScore: Number(g.totalScore) || 0,
+      totalGames: Number(g.totalGames) || 0,
+      bestScore: Number(g.bestScore) || 0,
+      // 只给展示字段，不用 openid 当 key，避免榜单暴露成员标识
+      profiles: Object.keys(g.profiles || {}).map((k) => {
+        const p = g.profiles[k] || {};
+        return {
+          nickName: typeof p.nickName === 'string' ? p.nickName.slice(0, 12) : '',
+          avatarUrl: typeof p.avatarUrl === 'string' && /^https:\/\//.test(p.avatarUrl)
+            ? p.avatarUrl.slice(0, 500) : ''
+        };
+      }).filter((p) => p.nickName || p.avatarUrl)
+    }))
+    .sort((a, b) => b.totalScore - a.totalScore)
+    .slice(0, limit);
+  return { ok: true, items: list };
+};

@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>烦什么蛇 · 管理后台</title>
+<style>
+:root{
+  --bg:#050810; --panel:#0B1322; --panel2:#0F1A2E; --line:rgba(34,211,238,.16);
+  --cyan:#22D3EE; --magenta:#F472B6; --amber:#FBBF24; --lime:#A3E635; --violet:#A78BFA;
+  --text:#E2E8F0; --muted:#8494AE; --danger:#FB7185;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.mono{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+.app{display:flex;min-height:100vh}
+/* 侧边栏 */
+.side{width:232px;flex:0 0 232px;background:linear-gradient(180deg,#081020,#050810);border-right:1px solid var(--line);display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.brand{padding:22px 20px;border-bottom:1px solid var(--line)}
+.brand h1{font-size:17px;font-weight:800;letter-spacing:.5px;color:#fff;text-shadow:0 0 14px rgba(34,211,238,.45)}
+.brand .tag{font-size:10px;color:var(--magenta);letter-spacing:2px;margin-top:4px}
+.nav{padding:14px 10px;flex:1;overflow-y:auto}
+.nav-item{display:flex;align-items:center;gap:11px;padding:11px 13px;border-radius:7px;color:var(--muted);cursor:pointer;margin-bottom:4px;font-size:13.5px;transition:.15s;border:1px solid transparent}
+.nav-item:hover{background:rgba(34,211,238,.06);color:var(--text)}
+.nav-item.on{background:rgba(34,211,238,.12);color:var(--cyan);border-color:rgba(34,211,238,.3);box-shadow:inset 3px 0 0 var(--cyan)}
+.nav-item .ic{width:18px;text-align:center;font-size:15px}
+.nav-sep{font-size:10px;color:#4A5C78;letter-spacing:2px;padding:16px 13px 6px}
+.side-foot{padding:14px 18px;border-top:1px solid var(--line);font-size:11px;color:#5A6B86}
+.src-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--amber);margin-right:6px;box-shadow:0 0 8px var(--amber)}
+/* 主区 */
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.top{height:64px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 28px;background:rgba(8,16,32,.6);position:sticky;top:0;z-index:10;backdrop-filter:blur(8px)}
+.top h2{font-size:18px;font-weight:700}
+.top .sub{font-size:11px;color:var(--muted);letter-spacing:1px;margin-top:2px}
+.top-actions{display:flex;gap:10px;align-items:center}
+.badge{font-size:11px;padding:5px 11px;border-radius:20px;border:1px solid rgba(251,191,36,.35);color:var(--amber);background:rgba(251,191,36,.08)}
+.content{padding:26px 28px;max-width:1440px;width:100%}
+.page{display:none}
+.page.on{display:block}
+/* 卡片 */
+.grid{display:grid;gap:16px}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.card{background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:10px;padding:18px 20px;position:relative;overflow:hidden}
+.card::before{content:"";position:absolute;top:0;left:0;right:0;height:1px;background:linear-gradient(90deg,transparent,rgba(34,211,238,.5),transparent)}
+.card h3{font-size:13px;color:var(--muted);font-weight:500;letter-spacing:.5px;margin-bottom:14px}
+.kpi{font-size:32px;font-weight:800;line-height:1;color:#fff}
+.kpi.cyan{color:var(--cyan);text-shadow:0 0 16px rgba(34,211,238,.4)}
+.kpi.magenta{color:var(--magenta);text-shadow:0 0 16px rgba(244,114,182,.4)}
+.kpi.amber{color:var(--amber)}
+.kpi.lime{color:var(--lime)}
+.delta{font-size:11px;color:var(--muted);margin-top:9px}
+.delta b{color:var(--lime);font-weight:600}
+/* 图表 */
+.chart-wrap{position:relative;height:220px}
+svg.chart{width:100%;height:100%;overflow:visible}
+.bar-row{display:flex;align-items:center;gap:10px;margin-bottom:11px;font-size:12px}
+.bar-row .lbl{width:64px;color:var(--muted);flex:0 0 64px;text-align:right}
+.bar-track{flex:1;height:9px;background:rgba(148,163,184,.1);border-radius:6px;overflow:hidden}
+.bar-fill{height:100%;border-radius:6px;background:linear-gradient(90deg,var(--cyan),var(--violet))}
+.bar-row .val{width:52px;text-align:right;color:var(--text);font-family:monospace}
+/* 词云 */
+.cloud{display:flex;flex-wrap:wrap;gap:9px;align-items:center;justify-content:center;padding:12px 4px;min-height:200px}
+.cloud span{line-height:1.2;cursor:default;transition:.15s}
+.cloud span:hover{filter:brightness(1.3)}
+/* 表格 */
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;padding:10px 12px;color:var(--muted);font-weight:500;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:10px 12px;border-bottom:1px solid rgba(148,163,184,.07)}
+tr:hover td{background:rgba(34,211,238,.035)}
+.pill{display:inline-block;padding:2px 9px;border-radius:12px;font-size:10.5px}
+.pill.solo{background:rgba(34,211,238,.12);color:var(--cyan)}
+.pill.team{background:rgba(244,114,182,.12);color:var(--magenta)}
+.pill.ok{background:rgba(163,230,53,.12);color:var(--lime)}
+.pill.warn{background:rgba(251,191,36,.12);color:var(--amber)}
+/* 表单 */
+.form-row{display:flex;flex-direction:column;gap:7px;margin-bottom:18px}
+.form-row label{font-size:12px;color:var(--muted)}
+.form-row .hint{font-size:11px;color:#5A6B86}
+input[type=text],input[type=number],textarea,select{background:#070C16;border:1px solid var(--line);border-radius:6px;color:var(--text);padding:10px 12px;font-size:13px;font-family:inherit;width:100%;outline:none;transition:.15s}
+input:focus,textarea:focus,select:focus{border-color:rgba(34,211,238,.5);box-shadow:0 0 0 3px rgba(34,211,238,.08)}
+textarea{resize:vertical;min-height:70px}
+.toggle-row{display:flex;align-items:center;justify-content:space-between;padding:13px 0;border-bottom:1px solid rgba(148,163,184,.07)}
+.toggle-row .t-label{font-size:13px}
+.toggle-row .t-desc{font-size:11px;color:var(--muted);margin-top:3px}
+.switch{width:42px;height:23px;border-radius:12px;background:#26334A;position:relative;cursor:pointer;transition:.2s;flex:0 0 42px}
+.switch::after{content:"";position:absolute;width:17px;height:17px;border-radius:50%;background:#8494AE;top:3px;left:3px;transition:.2s}
+.switch.on{background:rgba(34,211,238,.35)}
+.switch.on::after{left:22px;background:var(--cyan);box-shadow:0 0 10px var(--cyan)}
+.btn{background:linear-gradient(90deg,var(--cyan),var(--violet));color:#04121A;border:none;border-radius:6px;padding:10px 20px;font-size:13px;font-weight:700;cursor:pointer;transition:.15s;font-family:inherit}
+.btn:hover{filter:brightness(1.12)}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text);font-weight:500}
+.btn.ghost:hover{border-color:var(--cyan);color:var(--cyan)}
+.btn.sm{padding:6px 12px;font-size:11.5px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.sec-title{font-size:14px;font-weight:600;color:#fff;margin:4px 0 16px;display:flex;align-items:center;gap:9px}
+.sec-title::before{content:"";width:3px;height:15px;background:var(--magenta);border-radius:2px;box-shadow:0 0 8px var(--magenta)}
+.note{font-size:12px;color:var(--muted);background:rgba(34,211,238,.05);border-left:2px solid var(--cyan);padding:11px 14px;border-radius:0 6px 6px 0;line-height:1.7}
+.note b{color:var(--cyan)}
+.code{background:#050810;border:1px solid var(--line);border-radius:6px;padding:13px 15px;font-family:monospace;font-size:11.5px;color:var(--lime);overflow-x:auto;white-space:pre;margin:10px 0}
+.toast{position:fixed;bottom:28px;right:28px;background:var(--panel2);border:1px solid var(--cyan);border-radius:8px;padding:13px 20px;font-size:13px;color:var(--cyan);box-shadow:0 8px 30px rgba(0,0,0,.5);transform:translateY(80px);opacity:0;transition:.25s;z-index:99}
+.toast.show{transform:translateY(0);opacity:1}
+.empty{text-align:center;color:var(--muted);padding:40px;font-size:13px}
+/* 移动端 */
+.mtop{display:none}
+@media(max-width:860px){
+  .app{flex-direction:column}
+  .side{width:100%;flex:none;height:auto;position:static;border-right:none;border-bottom:1px solid var(--line)}
+  .brand{padding:14px 16px}.brand h1{font-size:15px}
+  .nav{display:flex;overflow-x:auto;padding:8px;gap:4px}
+  .nav-item{white-space:nowrap;margin:0;padding:8px 12px}
+  .nav-sep,.side-foot{display:none}
+  .top{padding:0 16px;height:56px}.top h2{font-size:15px}
+  .content{padding:16px}
+  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g2,.g3{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <h1>烦什么蛇</h1>
+      <div class="tag mono">CONTROL // 管理后台</div>
+    </div>
+    <nav class="nav" id="nav">
+      <div class="nav-sep">数据</div>
+      <div class="nav-item on" data-page="dash"><span class="ic">▦</span>数据总览</div>
+      <div class="nav-item" data-page="cloud"><span class="ic">✦</span>词云统计</div>
+      <div class="nav-item" data-page="rounds"><span class="ic">▤</span>对局记录</div>
+      <div class="nav-sep">运营</div>
+      <div class="nav-item" data-page="config"><span class="ic">⚙</span>运营配置</div>
+      <div class="nav-item" data-page="about"><span class="ic">ⓘ</span>接入说明</div>
+    </nav>
+    <div class="side-foot">
+      <span class="src-dot"></span>数据源：<span id="srcLabel">演示数据</span><br>
+      <span style="color:#3E4E68">v1.0 · 一期联网双人</span>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <div>
+        <h2 id="pageTitle">数据总览</h2>
+        <div class="sub mono" id="pageSub">OVERVIEW // 核心指标</div>
+      </div>
+      <div class="top-actions">
+        <span class="badge" id="modeBadge">● 演示模式</span>
+        <button class="btn ghost sm" onclick="exportData()">导出 JSON</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- 数据总览 -->
+      <section class="page on" id="page-dash">
+        <div class="grid g4" style="margin-bottom:16px">
+          <div class="card"><h3>总玩家数</h3><div class="kpi cyan" id="k-players">0</div><div class="delta">累计注册 <b id="k-players-new">+0</b> 今日</div></div>
+          <div class="card"><h3>累计对局</h3><div class="kpi magenta" id="k-rounds">0</div><div class="delta">今日 <b id="k-rounds-today">+0</b> 局</div></div>
+          <div class="card"><h3>累计吞字</h3><div class="kpi amber" id="k-words">0</div><div class="delta">全局词种 <span id="k-kinds">0</span></div></div>
+          <div class="card"><h3>今日活跃</h3><div class="kpi lime" id="k-dau">0</div><div class="delta">日活玩家 DAU</div></div>
+        </div>
+        <div class="grid g2" style="margin-bottom:16px">
+          <div class="card">
+            <h3>近 7 日对局趋势</h3>
+            <div class="chart-wrap"><svg class="chart" id="trendChart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg></div>
+          </div>
+          <div class="card">
+            <h3>模式分布</h3>
+            <div id="modeBars" style="margin-top:18px"></div>
+            <div style="margin-top:22px;padding-top:16px;border-top:1px solid var(--line)">
+              <h3 style="margin-bottom:12px">时段分布</h3>
+              <div id="hourBars"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>最近对局</h3>
+          <div style="overflow-x:auto"><table><thead><tr><th>玩家</th><th>模式</th><th>得分</th><th>连击</th><th>吞字</th><th>时长</th><th>时间</th></tr></thead><tbody id="recentRounds"></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- 词云统计 -->
+      <section class="page" id="page-cloud">
+        <div class="card" style="margin-bottom:16px">
+          <h3>全局词云 · 按累计出现次数</h3>
+          <div class="cloud" id="bigCloud"></div>
+        </div>
+        <div class="card">
+          <h3>词汇明细 · word_stats 集合</h3>
+          <div style="overflow-x:auto"><table><thead><tr><th>词条</th><th>档位</th><th>累计次数</th><th>占比</th><th>更新时间</th></tr></thead><tbody id="wordTable"></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- 对局记录 -->
+      <section class="page" id="page-rounds">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px;flex-wrap:wrap">
+            <h3 style="margin:0">对局明细 · rounds 集合</h3>
+            <div style="display:flex;gap:8px">
+              <input type="text" id="roundSearch" placeholder="搜索词条 / 玩家" style="width:190px" oninput="renderRounds()">
+              <select id="roundMode" style="width:120px" onchange="renderRounds()"><option value="">全部模式</option><option value="solo">单人</option><option value="team">双人</option></select>
+            </div>
+          </div>
+          <div style="overflow-x:auto"><table><thead><tr><th>ID</th><th>玩家</th><th>模式</th><th>得分</th><th>连击</th><th>吞字</th><th>时长</th><th>房间</th><th>时间</th></tr></thead><tbody id="allRounds"></tbody></table></div>
+          <div class="delta" id="roundCount" style="margin-top:12px"></div>
+        </div>
+      </section>
+
+      <!-- 运营配置 -->
+      <section class="page" id="page-config">
+        <div class="note" style="margin-bottom:18px">
+          <b>远程配置不发版：</b>这里的改动对应 <span class="mono">config</span> 集合，游戏启动时读取。演示模式下保存在浏览器本地，可导出 JSON；接入云开发后由云函数读取，改完玩家下次进游戏即生效。
+        </div>
+        <div class="grid g2">
+          <div class="card">
+            <div class="sec-title">品牌与公告</div>
+            <div class="form-row"><label>游戏显示名</label><input type="text" id="cfgName" maxlength="12"><div class="hint">玩家看到的游戏名，账号名不变</div></div>
+            <div class="form-row"><label>公告 / 标语</label><textarea id="cfgNotice" maxlength="60"></textarea><div class="hint">显示在开机页，留空则不显示</div></div>
+            <div class="form-row"><label>置顶词条（逗号分隔，最多 5 个）</label><input type="text" id="cfgPinned"><div class="hint">词云中优先展示的词</div></div>
+          </div>
+          <div class="card">
+            <div class="sec-title">功能开关</div>
+            <div class="toggle-row"><div><div class="t-label">单人行动</div><div class="t-desc">关闭后玩家无法进入单人模式</div></div><div class="switch on" data-key="solo" onclick="toggleSwitch(this)"></div></div>
+            <div class="toggle-row"><div><div class="t-label">联网双人</div><div class="t-desc">关闭后无法创建/加入房间</div></div><div class="switch on" data-key="coop" onclick="toggleSwitch(this)"></div></div>
+            <div class="toggle-row"><div><div class="t-label">好友排行榜</div><div class="t-desc">开放数据域好友榜入口</div></div><div class="switch on" data-key="rank" onclick="toggleSwitch(this)"></div></div>
+            <div class="toggle-row"><div><div class="t-label">全局词云</div><div class="t-desc">玩家查看全员词云的入口</div></div><div class="switch on" data-key="cloud" onclick="toggleSwitch(this)"></div></div>
+            <div style="margin-top:22px;display:flex;gap:10px">
+              <button class="btn" onclick="saveConfig()">保存配置</button>
+              <button class="btn ghost" onclick="resetConfig()">恢复默认</button>
+            </div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <h3>配置预览 · config 文档结构</h3>
+          <div class="code" id="cfgPreview">{}</div>
+        </div>
+      </section>
+
+      <!-- 接入说明 -->
+      <section class="page" id="page-about">
+        <div class="grid g2">
+          <div class="card">
+            <div class="sec-title">当前状态</div>
+            <p style="font-size:13px;color:var(--muted);line-height:1.9">
+              已接入腾讯云开发 <b style="color:var(--cyan)">cloud1</b> 环境。7 个云函数已部署、6 个集合已建好并配好最小权限；小游戏 <span class="mono">CLOUD_ENV</span> 已填入，联网双人 / 云存档 / 真实好友榜已解锁。<br><br>
+              后台通过 <span class="mono">adminData</span> 云函数读取真实数据，运营配置保存后写入云端 <span class="mono">config</span> 集合，玩家下次进入游戏即生效。若网络异常会自动回退演示数据。
+            </p>
+          </div>
+          <div class="card">
+            <div class="sec-title">已完成的云端接入</div>
+            <div style="font-size:13px;color:var(--muted);line-height:2">
+              <b style="color:var(--cyan)">✓</b> 云函数 ×8（含 adminData 数据接口）<br>
+              <b style="color:var(--cyan)">✓</b> 集合 ×6（最小权限 + 查询索引）<br>
+              <b style="color:var(--cyan)">✓</b> HTTP 网关 + 管理员口令鉴权<br>
+              <b style="color:var(--cyan)">✓</b> 小游戏 CLOUD_ENV 已配置
+            </div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <div class="sec-title">集合映射</div>
+          <div style="overflow-x:auto"><table><thead><tr><th>集合</th><th>本页面</th><th>含 openid</th><th>说明</th></tr></thead><tbody>
+            <tr><td class="mono">players</td><td>数据总览</td><td><span class="pill warn">是</span></td><td>玩家累计统计</td></tr>
+            <tr><td class="mono">rounds</td><td>对局记录</td><td><span class="pill warn">是</span></td><td>每局明细，180 天过期</td></tr>
+            <tr><td class="mono">word_stats</td><td>词云统计</td><td><span class="pill ok">否</span></td><td>匿名聚合词频</td></tr>
+            <tr><td class="mono">rooms</td><td>—</td><td><span class="pill warn">是</span></td><td>联网房间临时状态</td></tr>
+            <tr><td class="mono">config</td><td>运营配置</td><td><span class="pill ok">否</span></td><td>远程显示层配置</td></tr>
+            <tr><td class="mono">purge_log</td><td>—</td><td><span class="pill warn">哈希</span></td><td>删除审计</td></tr>
+          </tbody></table></div>
+        </div>
+        <div class="note" style="margin-top:16px">
+          <b>合规提醒：</b>players / rounds 含 openid，属去标识化个人信息。后台展示时 openid 已做掩码处理，导出 JSON 建议仅用于本地排查，不要外发。
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+/* ============ 数据层：云端优先 + 演示兜底 ============ */
+const STORE_KEY = 'fanshe_admin_config_v1';
+// 云端 HTTP 接口（adminData 云函数，经 HTTP 网关暴露）；token 为管理员口令
+const ADMIN_API = 'https://cloud1-d1ggzzpwwa3109113-1555987879.ap-shanghai.app.tcloudbase.com/admin';
+const ADMIN_TOKEN = 'quw6T5zaayHyktaZ';
+
+// 统一调用云端管理接口（JSONP：动态 script 标签，绕过浏览器跨域限制）
+let _jsonpSeq = 0;
+function adminCall(action, extra){
+  return new Promise((resolve, reject)=>{
+    const params = Object.assign({ action, token: ADMIN_TOKEN }, extra || {});
+    if(params.config && typeof params.config === 'object') params.config = JSON.stringify(params.config);
+    const cbName = '__adminCb_' + (++_jsonpSeq) + '_' + Date.now();
+    const timer = setTimeout(()=>{ cleanup(); reject(new Error('云端请求超时')); }, 12000);
+    function cleanup(){
+      clearTimeout(timer);
+      try{ delete window[cbName]; }catch(e){ window[cbName]=undefined; }
+      if(script.parentNode) script.parentNode.removeChild(script);
+    }
+    window[cbName] = function(json){ cleanup(); resolve(json); };
+    const url = ADMIN_API + '?' + Object.keys(params).map(k =>
+      encodeURIComponent(k)+'='+encodeURIComponent(params[k])
+    ).join('&') + '&callback=' + encodeURIComponent(cbName);
+    const script = document.createElement('script');
+    script.src = url;
+    script.onerror = ()=>{ cleanup(); reject(new Error('网络错误')); };
+    document.head.appendChild(script);
+  }).then(json=>{
+    if(!json || json.ok === false) throw new Error((json && json.error) || '接口错误');
+    return json;
+  });
+}
+
+function mulberry32(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+
+// 生成演示数据
+function makeDemoData(){
+  const rnd = mulberry32(20261210);
+  const wordPool = ['晚风','夏天','烤红薯','cat','月亮','小时候','星星','sunny','星期三','海风','好天气','碎碎念','躲猫猫','冰汽水','便利店','日落','耳机','作业','蝉鸣','萤火虫','雪糕','单车','暑假','云朵','旧相册','汽水','晚自习','粉笔','操场','流星'];
+  const tierOf = i => i<8?'big':(i<18?'medium':'small');
+  // word_stats
+  const wordStats = wordPool.map((w,i)=>({
+    word:w, tier:tierOf(i), count:Math.floor(220*rnd())+ (30-i)*3 + 20,
+    createdAt:Date.now()-(20+i)*86400000, updatedAt:Date.now()-Math.floor(rnd()*5)*86400000
+  })).sort((a,b)=>b.count-a.count);
+  // players
+  const players=[];
+  for(let i=0;i<28;i++){
+    const games=Math.floor(28*rnd())+1;
+    players.push({
+      _id:'p'+i, _openid:'o'+Math.floor(rnd()*1e12).toString(36).padStart(9,'x'),
+      best:Math.floor(480*rnd())+60, totalGames:games,
+      totalScore:games*Math.floor(120*rnd()+40), totalWords:games*Math.floor(9*rnd()+3),
+      firstPlayAt:Date.now()-Math.floor(60*rnd()+3)*86400000,
+      lastPlayAt:Date.now()-Math.floor(rnd()*6)*86400000, status:'active'
+    });
+  }
+  // rounds
+  const rounds=[];
+  for(let i=0;i<60;i++){
+    const n=Math.floor(9*rnd()+2);
+    const words=[];for(let j=0;j<n;j++)words.push(wordPool[Math.floor(rnd()*wordPool.length)]);
+    const mode=rnd()<0.72?'solo':'team';
+    rounds.push({
+      _id:'r'+i, _openid:players[Math.floor(rnd()*players.length)]._openid,
+      modeId:mode, score:Math.floor(420*rnd()+30), maxCombo:Math.floor(5*rnd())+1,
+      words, wordCount:words.length, duration:Math.floor(220*rnd()+25),
+      roomId:mode==='team'?'RM'+Math.floor(99999*rnd()):null,
+      suspicious:false, createdAt:Date.now()-Math.floor(rnd()*7*86400000)
+    });
+  }
+  rounds.sort((a,b)=>b.createdAt-a.createdAt);
+  return {players,rounds,wordStats};
+}
+
+const DataSource = {
+  data:null,
+  isCloud:false,
+  async load(){
+    try{
+      const res = await adminCall('dashboard', { limit: 300 });
+      const d = res.data;
+      // 云端集合为空时，仍按真实数据显示（不做假数据），仅在完全连不上时回退
+      this.data = {
+        players: d.players || [],
+        rounds: d.rounds || [],
+        wordStats: d.wordStats || []
+      };
+      this.isCloud = true;
+      return this.data;
+    }catch(e){
+      console.warn('云端加载失败，回退演示数据', e);
+      this.isCloud = false;
+      this.data = makeDemoData();
+      return this.data;
+    }
+  }
+};
+
+/* ============ 配置层 ============ */
+const DEFAULT_CONFIG = {
+  displayName:'烦什么蛇',
+  notice:'吃掉文字，攒出你的词云',
+  pinned:['晚风','夏天','月亮'],
+  switches:{solo:true,coop:true,rank:true,cloud:true},
+  updatedAt:Date.now()
+};
+function loadConfig(){
+  try{const s=localStorage.getItem(STORE_KEY);return s?Object.assign({},DEFAULT_CONFIG,JSON.parse(s)):Object.assign({},DEFAULT_CONFIG);}
+  catch(e){return Object.assign({},DEFAULT_CONFIG);}
+}
+async function saveConfig(){
+  const cfg={
+    displayName:document.getElementById('cfgName').value.trim()||'烦什么蛇',
+    notice:document.getElementById('cfgNotice').value.trim(),
+    pinned:document.getElementById('cfgPinned').value.split(/[,，]/).map(s=>s.trim()).filter(Boolean).slice(0,5),
+    switches:{}, updatedAt:Date.now()
+  };
+  document.querySelectorAll('.switch').forEach(sw=>{cfg.switches[sw.dataset.key]=sw.classList.contains('on')});
+  localStorage.setItem(STORE_KEY,JSON.stringify(cfg));
+  renderConfigPreview(cfg);
+  if(DataSource.isCloud){
+    try{
+      await adminCall('configSet', { config: cfg });
+      toast('配置已保存到云端，玩家下次进入生效');
+    }catch(e){
+      toast('云端保存失败，已存本地：'+e.message);
+    }
+  }else{
+    toast('配置已保存（本地演示）');
+  }
+}
+async function resetConfig(){
+  localStorage.removeItem(STORE_KEY);
+  if(DataSource.isCloud){
+    try{ await adminCall('configSet', { config: DEFAULT_CONFIG }); }catch(e){}
+  }
+  fillConfigForm(DEFAULT_CONFIG);
+  renderConfigPreview(DEFAULT_CONFIG);
+  toast('已恢复默认配置');
+}
+function fillConfigForm(cfg){
+  document.getElementById('cfgName').value=cfg.displayName;
+  document.getElementById('cfgNotice').value=cfg.notice;
+  document.getElementById('cfgPinned').value=(cfg.pinned||[]).join(', ');
+  document.querySelectorAll('.switch').forEach(sw=>{sw.classList.toggle('on',!!cfg.switches[sw.dataset.key])});
+}
+function renderConfigPreview(cfg){
+  document.getElementById('cfgPreview').textContent=JSON.stringify({
+    _id:'global', displayName:cfg.displayName, notice:cfg.notice,
+    pinnedWords:cfg.pinned, features:cfg.switches, updatedAt:new Date(cfg.updatedAt).toISOString()
+  },null,2);
+}
+function toggleSwitch(el){el.classList.toggle('on')}
+
+/* ============ 工具 ============ */
+function fmt(n){return n>=10000?(n/10000).toFixed(1)+'万':String(n)}
+function maskOpenid(id){return id? id.slice(0,5)+'···'+id.slice(-4):'—'}
+function timeAgo(ts){
+  const d=Date.now()-ts;
+  if(d<3600000)return Math.max(1,Math.floor(d/60000))+' 分钟前';
+  if(d<86400000)return Math.floor(d/3600000)+' 小时前';
+  if(d<7*86400000)return Math.floor(d/86400000)+' 天前';
+  return new Date(ts).toLocaleDateString('zh-CN');
+}
+function dateStr(ts){const d=new Date(ts);return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`}
+function toast(msg){
+  const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');
+  clearTimeout(t._timer);t._timer=setTimeout(()=>t.classList.remove('show'),2200);
+}
+function exportData(){
+  const blob=new Blob(JSON.stringify({
+    exportedAt:new Date().toISOString(), source:DataSource.isCloud?'cloud':'demo',
+    config:loadConfig(), data:DataSource.data
+  },null,2),{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+  a.download='fanshe-admin-data-'+Date.now()+'.json';a.click();
+  toast('数据已导出');
+}
+
+/* ============ 页面渲染 ============ */
+function renderDash(){
+  const {players,rounds,wordStats}=DataSource.data;
+  const todayStart=new Date();todayStart.setHours(0,0,0,0);
+  const todayRounds=rounds.filter(r=>r.createdAt>=todayStart.getTime());
+  const newPlayers=players.filter(p=>p.lastPlayAt>=todayStart.getTime());
+  const totalWords=wordStats.reduce((s,w)=>s+w.count,0);
+  document.getElementById('k-players').textContent=fmt(players.length);
+  document.getElementById('k-rounds').textContent=fmt(rounds.length);
+  document.getElementById('k-words').textContent=fmt(totalWords);
+  document.getElementById('k-kinds').textContent=wordStats.length;
+  document.getElementById('k-dau').textContent=fmt(newPlayers.length);
+  document.getElementById('k-players-new').textContent='+'+newPlayers.length;
+  document.getElementById('k-rounds-today').textContent='+'+todayRounds.length;
+
+  // 趋势图
+  const days=[];const counts=[];
+  for(let i=6;i>=0;i--){
+    const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-i);
+    days.push((d.getMonth()+1)+'/'+d.getDate());
+    counts.push(rounds.filter(r=>r.createdAt>=d.getTime()&&r.createdAt<d.getTime()+86400000).length);
+  }
+  drawTrend(days,counts);
+
+  // 模式分布
+  const solo=rounds.filter(r=>r.modeId==='solo').length;
+  const team=rounds.filter(r=>r.modeId==='team').length;
+  const tot=solo+team||1;
+  document.getElementById('modeBars').innerHTML=barRow('单人',solo,tot)+barRow('双人',team,tot);
+  // 时段分布
+  const hours=[0,0,0,0];
+  rounds.forEach(r=>{const h=new Date(r.createdAt).getHours();hours[h<6?0:h<12?1:h<18?2:3]++});
+  const hmax=Math.max(...hours,1);
+  document.getElementById('hourBars').innerHTML=['凌晨','上午','下午','晚上'].map((l,i)=>barRow(l,hours[i],hmax)).join('');
+
+  // 最近对局
+  document.getElementById('recentRounds').innerHTML=rounds.slice(0,8).map(r=>`
+    <tr><td class="mono">${maskOpenid(r._openid)}</td>
+    <td><span class="pill ${r.modeId}">${r.modeId==='solo'?'单人':'双人'}</span></td>
+    <td style="color:var(--cyan);font-weight:600">${r.score}</td>
+    <td>×${r.maxCombo}</td><td>${r.wordCount}</td><td>${r.duration}s</td>
+    <td class="mono" style="color:var(--muted)">${timeAgo(r.createdAt)}</td></tr>`).join('');
+}
+function barRow(label,val,max){
+  const pct=Math.round(val/max*100);
+  return `<div class="bar-row"><span class="lbl">${label}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><span class="val">${val}</span></div>`;
+}
+function drawTrend(labels,values){
+  const svg=document.getElementById('trendChart');
+  const W=600,H=220,padL=34,padB=28,padT=14,padR=10;
+  const max=Math.max(...values,1);
+  const x=i=>padL+i*(W-padL-padR)/(labels.length-1);
+  const y=v=>padT+(H-padT-padB)*(1-v/max);
+  let s='';
+  // 网格线
+  for(let i=0;i<=4;i++){
+    const gy=padT+(H-padT-padB)*i/4;
+    s+=`<line x1="${padL}" y1="${gy}" x2="${W-padR}" y2="${gy}" stroke="rgba(148,163,184,.1)" stroke-width="1"/>`;
+    s+=`<text x="${padL-8}" y="${gy+4}" fill="#5A6B86" font-size="10" text-anchor="end">${Math.round(max*(1-i/4))}</text>`;
+  }
+  // 面积 + 折线
+  const pts=values.map((v,i)=>`${x(i)},${y(v)}`).join(' ');
+  s+=`<polygon points="${padL},${H-padB} ${pts} ${W-padR},${H-padB}" fill="rgba(34,211,238,.12)"/>`;
+  s+=`<polyline points="${pts}" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linejoin="round"/>`;
+  values.forEach((v,i)=>{
+    s+=`<circle cx="${x(i)}" cy="${y(v)}" r="3.5" fill="#22D3EE" stroke="#050810" stroke-width="1.5"/>`;
+    s+=`<text x="${x(i)}" y="${y(v)-10}" fill="#22D3EE" font-size="10" text-anchor="middle">${v}</text>`;
+    s+=`<text x="${x(i)}" y="${H-8}" fill="#5A6B86" font-size="10" text-anchor="middle">${labels[i]}</text>`;
+  });
+  svg.innerHTML=s;
+}
+
+function renderCloud(){
+  const {wordStats}=DataSource.data;
+  const max=wordStats[0]?wordStats[0].count:1;
+  const colors=['#22D3EE','#F472B6','#FBBF24','#A78BFA','#A3E635'];
+  document.getElementById('bigCloud').innerHTML=wordStats.slice(0,30).map((w,i)=>{
+    const size=Math.round(13+32*(w.count/max));
+    const c=colors[i%colors.length];
+    const glow=i<5?`text-shadow:0 0 14px ${c}88`:'';
+    return `<span style="font-size:${size}px;color:${c};font-weight:${i<8?700:500};${glow}">${w.word}</span>`;
+  }).join('');
+  const total=wordStats.reduce((s,w)=>s+w.count,0)||1;
+  document.getElementById('wordTable').innerHTML=wordStats.map((w,i)=>`
+    <tr><td style="color:var(--cyan);font-weight:600">${w.word}</td>
+    <td><span class="pill ${w.tier==='big'?'team':(w.tier==='medium'?'warn':'solo')}">${w.tier}</span></td>
+    <td class="mono">${w.count}</td>
+    <td class="mono" style="color:var(--muted)">${(w.count/total*100).toFixed(1)}%</td>
+    <td class="mono" style="color:var(--muted)">${timeAgo(w.updatedAt)}</td></tr>`).join('');
+}
+
+function renderRounds(){
+  const {rounds,players}=DataSource.data;
+  const kw=document.getElementById('roundSearch').value.trim().toLowerCase();
+  const mode=document.getElementById('roundMode').value;
+  const openidOf=(p)=>players.find(p=>p._openid===p)?p._openid:null;
+  let list=rounds.filter(r=>{
+    if(mode&&r.modeId!==mode)return false;
+    if(kw){
+      const pid=maskOpenid(r._openid).toLowerCase();
+      if(pid.indexOf(kw)<0 && !r.words.some(w=>w.toLowerCase().indexOf(kw)>=0))return false;
+    }
+    return true;
+  });
+  document.getElementById('allRounds').innerHTML=list.slice(0,50).map(r=>`
+    <tr><td class="mono" style="color:#5A6B86">${r._id}</td>
+    <td class="mono">${maskOpenid(r._openid)}</td>
+    <td><span class="pill ${r.modeId}">${r.modeId==='solo'?'单人':'双人'}</span></td>
+    <td style="color:var(--cyan);font-weight:600">${r.score}</td>
+    <td>×${r.maxCombo}</td><td>${r.wordCount}</td><td>${r.duration}s</td>
+    <td class="mono" style="color:var(--muted)">${r.roomId||'—'}</td>
+    <td class="mono" style="color:var(--muted)">${dateStr(r.createdAt)}</td></tr>`).join('');
+  document.getElementById('roundCount').textContent=`共 ${list.length} 局，显示前 ${Math.min(50,list.length)} 条`;
+}
+
+/* ============ 导航 ============ */
+const PAGE_META={
+  dash:['数据总览','OVERVIEW // 核心指标'],
+  cloud:['词云统计','WORD CLOUD // 全局词汇'],
+  rounds:['对局记录','ROUNDS // 对局明细'],
+  config:['运营配置','CONFIG // 远程开关'],
+  about:['接入说明','SETUP // 数据与合规']
+};
+function switchPage(name){
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.toggle('on',n.dataset.page===name));
+  document.querySelectorAll('.page').forEach(p=>p.classList.toggle('on',p.id==='page-'+name));
+  document.getElementById('pageTitle').textContent=PAGE_META[name][0];
+  document.getElementById('pageSub').textContent=PAGE_META[name][1];
+  window.scrollTo(0,0);
+}
+document.getElementById('nav').addEventListener('click',e=>{
+  const item=e.target.closest('.nav-item');if(item)switchPage(item.dataset.page);
+});
+
+/* ============ 启动 ============ */
+(async function init(){
+  await DataSource.load();
+  let cfg=loadConfig();
+  if(DataSource.isCloud){
+    try{
+      const res=await adminCall('configGet');
+      if(res.config){
+        cfg=Object.assign({},DEFAULT_CONFIG,res.config);
+        localStorage.setItem(STORE_KEY,JSON.stringify(cfg));
+      }
+    }catch(e){ console.warn('云端配置读取失败，用本地', e); }
+  }
+  fillConfigForm(cfg);renderConfigPreview(cfg);
+  renderDash();renderCloud();renderRounds();
+  document.getElementById('srcLabel').textContent=DataSource.isCloud?'真实云数据':'演示数据';
+  document.getElementById('modeBadge').textContent=DataSource.isCloud?'● 云端模式':'● 演示模式';
+  const dot=document.querySelector('.src-dot');
+  if(dot) dot.style.background=DataSource.isCloud?'var(--cyan)':'var(--amber)';
+  if(DataSource.isCloud && DataSource.data.rounds.length===0){
+    setTimeout(()=>toast('云端已连通，暂无对局数据 · 去小游戏玩几局即会显示'),800);
+  }
+})();
+</script>
+</body>
+</html>
