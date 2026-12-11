@@ -118,15 +118,10 @@ function createCloudAdapter() {
     async updateRoomProfile(code, profile) {
       return call('room', { action: 'profile', code, profile: profile || {} });
     },
-    // 开局：房主上传初始世界（词池/双蛇/难度倍率），云端建权威账本
-    async startRoom(code, worldInit) {
-      return call('room', Object.assign({ action: 'start', code }, worldInit || {}));
+    // 开局：云端统一分配回合号 + 保存组队榜组信息（玩法走帧同步，不搬快照）
+    async startRoom(code, meta) {
+      return call('room', Object.assign({ action: 'start', code }, meta || {}));
     },
-    // 每端上报自己的蛇/吃词/死亡，云端仲裁后返回权威世界
-    async syncRoom(code, payload) {
-      return call('room', Object.assign({ action: 'sync', code }, payload || {}));
-    },
-    async sendDir(code, x, y) { return call('room', { action: 'dir', code, x, y }); },
     async leaveRoom() { return call('room', { action: 'leave' }); },
 
     watchRoom(roomId, onSnapshot) {

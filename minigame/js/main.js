@@ -57,9 +57,8 @@ const app = {
   cloudLastSyncOk: null,
   cloudLastSyncError: '',
   openDataReady: false,
-  lockstep: null,          // 帧同步核心层实例
+  lockstep: null,          // 帧同步核心层实例（双人联机唯一通道）
   lockstepReady: false,    // 是否已登录帧同步服务
-  transport: 'cloud',      // 'lockstep'（官方帧同步）| 'cloud'（旧事件同步降级）
   lockstepError: ''
 };
 
@@ -67,11 +66,7 @@ let lastTs = 0;
 let roomWatcher = null;
 let roomPollTimer = null;
 let roomPollingBusy = false;
-let coopSyncTimer = null;
-let lastCoopSyncTs = 0;
-let coopSyncWarned = false;
 let coopStarting = false;
-let syncInFlight = false;   // 世界同步在途锁：一次请求没回来前不再发下一条，防止请求堆积导致卡顿
 let lastRoomRound = null;
 let lastRoomState = null;
 
@@ -131,8 +126,7 @@ async function start() {
     console.warn('[main] 云开发不可用，使用本地存档', e);
   }
 
-  // 帧同步服务：登录后即可建/加帧同步房间。
-  // 不支持（鸿蒙/低版本）或登录失败时自动降级到旧的云函数事件同步，联机仍可用。
+  // 帧同步服务：登录后即可建/加帧同步房间（双人联机唯一通道）。
   await initLockstep();
 
   lastTs = 0;
@@ -140,16 +134,14 @@ async function start() {
 }
 
 /**
- * 初始化微信官方帧同步服务。
- * 成功 => transport='lockstep'（两端确定性，实时且不卡）；
- * 失败 => transport='cloud'（保留旧事件同步降级路径）。
+ * 初始化微信官方帧同步服务（双人联机唯一通道）。
+ * 单人模式不依赖它；帧同步不可用时仅双人入口会提示，首页/单人正常玩。
  */
 async function initLockstep() {
   const ls = Lockstep.createLockstep();
   app.lockstep = ls;
   if (!ls.init()) {
-    app.lockstepError = '当前环境不支持帧同步（鸿蒙/微信版本过低），已降级为云同步';
-    app.transport = 'cloud';
+    app.lockstepError = '当前环境不支持微信帧同步，双人联机不可用（鸿蒙/低版本微信）';
     console.warn('[main]', app.lockstepError);
     return;
   }
@@ -163,13 +155,18 @@ async function initLockstep() {
   try {
     await ls.login();
     app.lockstepReady = true;
-    app.transport = 'lockstep';
     console.log('[main] 帧同步服务已登录');
   } catch (e) {
     app.lockstepError = (e && (e.errMsg || e.message)) || String(e);
-    app.transport = 'cloud';
-    console.warn('[main] 帧同步登录失败，降级为云同步', e);
+    console.warn('[main] 帧同步登录失败', e);
   }
+}
+
+/** 双人联机入口守卫：帧同步未就绪时明确拦截，避免进入后无法开局 */
+function requireLockstep() {
+  if (app.lockstepReady && app.lockstep) return true;
+  toast(app.lockstepError || '双人联机需要微信帧同步，请升级微信或使用安卓/iOS');
+  return false;
 }
 
 /** 帧同步房间信息变化：两端确定自己的 seat，队友据此进入对局 */
@@ -209,26 +206,12 @@ async function onLockBroadcast(res) {
 
 function registerModes() {
   Registry.register(createSolo());
-  // 联网双人：帧同步确定性版（安卓/iOS，主路径）
-  try {
-    const coop = require('./modes/coopOnline');
-    Registry.register(coop.createCoopOnline());
-  } catch (e) {
-    console.warn('[main] 帧同步双人插件未加载', e);
-  }
-  // 联网双人：旧事件同步降级版（鸿蒙/低版本，帧同步不可用时）
-  try {
-    const legacy = require('./modes/coopOnlineLegacy');
-    Registry.register(legacy.createCoopOnlineLegacy());
-  } catch (e) {
-    console.warn('[main] 云同步降级插件未加载', e);
-  }
+  // 联网双人：帧同步确定性版（唯一联机通道）
+  const coop = require('./modes/coopOnline');
+  Registry.register(coop.createCoopOnline());
 }
 
-/** 当前联网双人应使用的 mode id */
-function coopModeId() {
-  return app.transport === 'lockstep' ? 'coop_online' : 'coop_online_legacy';
-}
+const COOP_MODE_ID = 'coop_online';
 
 function installSystems() {
   WordCloud.install();
@@ -342,13 +325,8 @@ function bindEvents() {
     app.state = app.plugin.getState();
     switchScreen('result');
     // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
-    if (app.netMode) {
-      if (app.transport === 'lockstep' && app.lockstep) {
-        app.lockstep.endGame(); // 结束帧同步对局（幂等）
-      } else {
-        syncCoopWorld('over'); // 降级：把最后的蛇状态/死亡补报一次（幂等）
-        stopCoopSync();
-      }
+    if (app.netMode && app.lockstep) {
+      app.lockstep.endGame(); // 结束帧同步对局（幂等）
     }
     persistGameOver(p.record);
   });
@@ -536,16 +514,11 @@ function onDirection(x, y) {
     bus.emit('onTurn');
   }
   app.plugin.onInput(seat, { x, y });
-  if (app.netMode) {
-    if (app.transport === 'lockstep' && app.lockstep) {
-      // 帧同步：方向码上传，服务端广播给两端，两端在同一帧应用（严格确定性）
-      const code = app.plugin.consumePendingCode
-        ? app.plugin.consumePendingCode() : 0;
-      if (code) app.lockstep.uploadInput(seat, code);
-    } else if (app.myRole === 'guest' && app.cloud && app.roomCode) {
-      // 降级：旧云函数方向通道
-      app.cloud.sendDir(app.roomCode, x, y).catch(() => {});
-    }
+  if (app.netMode && app.lockstep) {
+    // 帧同步：方向码上传，服务端广播给两端，两端在同一帧应用（严格确定性）
+    const code = app.plugin.consumePendingCode
+      ? app.plugin.consumePendingCode() : 0;
+    if (code) app.lockstep.uploadInput(seat, code);
   }
   app.state = app.plugin.getState();
 }
@@ -627,21 +600,12 @@ async function createRoom() {
   app.roomProfiles = { host: myDisplayProfile() || {}, guest: {} };
   lastRoomRound = 0;
   lastRoomState = null;
+  if (!requireLockstep()) return;
   switchScreen('room');
   try {
-    // 帧同步：先建帧同步房间，拿到 accessInfo 绑定到短码。
-    // 失败则退回旧模式（accessInfo 为空，云函数按旧逻辑建普通房间）。
-    let lock = null;
-    if (app.transport === 'lockstep' && app.lockstep && app.lockstepReady) {
-      try {
-        const lr = await app.lockstep.createRoom();
-        lock = { accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0 };
-      } catch (e) {
-        console.warn('[main] 帧同步建房失败，降级为云同步', e);
-        app.transport = 'cloud';
-        toast('帧同步暂不可用，已切换为云同步');
-      }
-    }
+    // 先建帧同步房间，拿到 accessInfo 绑定到 5 位短码。
+    const lr = await app.lockstep.createRoom();
+    const lock = { accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0 };
     const res = await app.cloud.createRoom(undefined, myDisplayProfile() || {}, lock);
     app.roomCode = res && res.code ? res.code : genRoomCode();
     app.roomProfiles.host = (res && res.hostProfile) || myDisplayProfile() || {};
@@ -670,6 +634,7 @@ async function joinRoom() {
   // 虚拟键盘打开时，「加入房间」按钮被遮罩屏蔽，正常不会走到这里；保险收起
   if (app.keypadOpen) closeKeypad();
   if (!app.cloud) { toast('云开发未开启，联网双人暂不可用'); return; }
+  if (!requireLockstep()) return;
   const code = app.roomInput || '';
   if (code.length !== CFG.ROOM.codeLength) { toast('请输入 5 位房间号'); return; }
   try {
@@ -691,16 +656,9 @@ async function joinRoom() {
     // 难度统一用房主的，保证两端确定性逻辑一致
     app.difficulty = (res && res.difficulty) || app.difficulty;
     // 帧同步：用云端绑定的 accessInfo 加入同一个帧同步房间
-    if (app.transport === 'lockstep' && app.lockstep && app.lockstepReady && res.accessInfo) {
-      try {
-        await app.lockstep.joinRoom(res.accessInfo);
-        await app.lockstep.getRoomInfo(); // 拉取成员，判定 seat
-      } catch (e) {
-        console.warn('[main] 帧同步加房失败，降级为云同步', e);
-        app.transport = 'cloud';
-        toast('帧同步加入失败，已切换为云同步');
-      }
-    }
+    if (!res.accessInfo) { toast('房间帧同步信息丢失，请让房主重建房间'); return; }
+    await app.lockstep.joinRoom(res.accessInfo);
+    await app.lockstep.getRoomInfo(); // 拉取成员，判定 seat
     // 从 0 开始：若加入的是已开局房间，状态轮询会立刻拉起当前回合
     lastRoomRound = 0;
     lastRoomState = null;
@@ -740,17 +698,7 @@ function applyRoomState(snap) {
     if (app.myRole === 'guest') startRemoteCoop();
   }
 
-  // 降级模式才应用云端权威世界账本；帧同步模式下状态由两端确定性逻辑产生，
-  // 绝不覆盖，否则会引入分叉。
-  if (app.transport !== 'lockstep' && snap.world && app.plugin &&
-      typeof app.plugin.applyWorld === 'function') {
-    const wr = Number(snap.world.round) || 0;
-    // 只应用当前回合的世界，避免上一局的迟到数据污染新局
-    if (!wr || wr === lastRoomRound) {
-      app.plugin.applyWorld(snap.world);
-      app.state = app.plugin.getState();
-    }
-  }
+  // 状态完全由两端确定性逻辑产生；云端世界账本不再下发，避免引入分叉。
 }
 
 /** 队友收到新回合：只启动一次，避免 watch + 轮询重复重置游戏 */
@@ -759,12 +707,6 @@ async function startRemoteCoop() {
   coopStarting = true;
   try {
     await startCoop(false);
-    // 降级模式：开局期间到达的 world 补一次；帧同步模式不需要（本地已确定性起局）
-    if (app.transport !== 'lockstep' && lastRoomState && lastRoomState.world && app.plugin &&
-        typeof app.plugin.applyWorld === 'function') {
-      app.plugin.applyWorld(lastRoomState.world);
-      app.state = app.plugin.getState();
-    }
     pollRoom(app.roomCode);
   } finally {
     coopStarting = false;
@@ -809,148 +751,46 @@ function watchRoom(code) {
 }
 
 async function roomStart() {
-  // 房主开局：先在云端建立世界账本（词池/双蛇/难度），队友轮询到 round 变化后各自本地开局。
+  // 帧同步确定性开局：回合数由云端统一分配（保证 seed = 短码#回合 两端一致），
+  // 之后词池/蛇/吃词/计分全由两端本地确定性逻辑产生，不再搬云函数快照。
   if (app.myRole !== 'host') { toast('只有房主可以开始游戏'); return; }
+  if (!requireLockstep()) return;
   if (!app.peerId) {
     await pollRoom(app.roomCode);
     if (!app.peerId) { toast('等待队友加入后再开始'); return; }
   }
-  // —— 帧同步模式：两端确定性开局 ——
-  // 回合数仍需云端统一分配（保证 seed = 短码#回合 两端一致），
-  // 之后词池/蛇/吃词/计分全由两端本地确定性逻辑产生，不再搬云函数快照。
-  if (app.transport === 'lockstep' && app.lockstep && app.lockstepReady) {
-    try {
-      let round = (lastRoomRound || 0) + 1;
-      if (app.cloud && app.roomCode) {
-        const r = await app.cloud.startRoom(app.roomCode, {
-          difficulty: app.difficulty,
-          scoreMul: (CFG.DIFFICULTY[app.difficulty] || {}).scoreMul || 1
-        });
-        if (r && r.ok === false) { toast('开始失败：' + ((r && r.error) || '未知错误')); return; }
-        round = (r && r.round) || round;
-        // 组队榜所需的组信息：从 startRoom 回包落到 lastRoomState，供 startCoop 读取
-        if (r) {
-          lastRoomState = Object.assign({}, lastRoomState || {}, {
-            groupKey: r.groupKey, members: r.members
-          });
-        }
-      }
-      lastRoomRound = round;
-      // 房主先本地起局（此时不 startGame），worldInit 只用于云端记账，不再下发
-      await startCoop(true, true);
-      // 广播 START：两端收到后各自 startGame，帧同步通道真正打开
-      await app.lockstep.broadcastStart();
-      toast('对局开始');
-    } catch (e) {
-      toast('开始失败：' + (e.errMsg || e.message || ''));
-    }
-    return;
-  }
-  // —— 降级模式：旧云函数事件同步 ——
-  if (app.cloud && app.roomCode) {
-    // 房主本地先初始化一局，拿到初始词池和两条蛇，作为世界账本初值上传。
-    await startCoop(true, true);
-    try {
-      const st = app.plugin && app.plugin.getState ? app.plugin.getState() : null;
-      // snake -> body：云函数 sanitizeSnake 两种字段都兼容，这里统一成 body 更规范。
-      const snakeState = (p) => p ? { body: p.snake, dir: p.dir } : null;
-      const worldInit = {
-        foods: (st && st.foods) || [],
-        hostSnake: st && st.players ? snakeState(st.players[0]) : null,
-        guestSnake: st && st.players ? snakeState(st.players[1]) : null,
+  try {
+    let round = (lastRoomRound || 0) + 1;
+    if (app.cloud && app.roomCode) {
+      const r = await app.cloud.startRoom(app.roomCode, {
+        difficulty: app.difficulty,
         scoreMul: (CFG.DIFFICULTY[app.difficulty] || {}).scoreMul || 1
-      };
-      const res = await app.cloud.startRoom(app.roomCode, worldInit);
-      if (!res || res.ok === false) {
-        toast('开始失败：' + ((res && res.error) || '未知错误'));
-        return;
+      });
+      if (r && r.ok === false) { toast('开始失败：' + ((r && r.error) || '未知错误')); return; }
+      round = (r && r.round) || round;
+      // 组队榜所需的组信息：从 startRoom 回包落到 lastRoomState，供 startCoop 读取
+      if (r) {
+        lastRoomState = Object.assign({}, lastRoomState || {}, {
+          groupKey: r.groupKey, members: r.members
+        });
       }
-      lastRoomRound = res.round || (lastRoomRound || 0) + 1;
-      if (res.world && app.plugin && app.plugin.applyWorld) {
-        app.plugin.applyWorld(res.world);
-        app.state = app.plugin.getState();
-      }
-    } catch (e) {
-      toast('开始失败：' + (e.errMsg || e.message || ''));
-      return;
     }
-  } else {
+    lastRoomRound = round;
+    // 房主先本地起局（此时不 startGame），只用于本地初始化
     await startCoop(true, true);
+    // 广播 START：两端收到后各自 startGame，帧同步通道真正打开
+    await app.lockstep.broadcastStart();
+    toast('对局开始');
+  } catch (e) {
+    toast('开始失败：' + (e.errMsg || e.message || ''));
   }
-  startCoopSync();
-}
-
-/**
- * 世界账本同步：两端都上报「本机蛇 + 吃到的词 + 死亡」，云端仲裁后回传权威世界。
- * 两端都是本地权威（各跑各的蛇），不再有「房主跑、队友旁观」之分。
- */
-/**
- * 事件同步（真实时架构）：
- * 画面完全由本机 tick 驱动（两条蛇都本地实时跑），网络只传极小的离散事件——
- * 转向 / 吃词 / 失败 + 低频位置校正。云端仲裁后回传增量事件，本机再应用。
- *
- * 性能要点：
- * - 报文从「整条蛇快照」降到「几个事件」，体积减小一个数量级，云函数事务更快。
- * - syncInFlight 在途锁：同一时刻最多 1 条请求，返回后才发下一条，杜绝堆积。
- * - 有事件立即发（降低转向/吃词延迟）；无事件时低频心跳（拿对方事件 + 校正）。
- */
-function syncCoopWorld(tag) {
-  if (syncInFlight) return false;
-  if (!app.cloud || !app.roomCode || !app.plugin ||
-      typeof app.plugin.buildSync !== 'function' ||
-      typeof app.plugin.applyWorld !== 'function') return false;
-  const hasPending = typeof app.plugin.hasPendingEvents === 'function'
-    ? app.plugin.hasPendingEvents() : true;
-  // 无事件时心跳间隔放宽到 200ms，减少云函数调用；有事件则每次定时器都尝试发。
-  if (tag === 'tick' && !hasPending && Date.now() - lastCoopSyncTs < 200) return false;
-  const payload = app.plugin.buildSync();
-  payload.round = lastRoomRound;
-  syncInFlight = true;
-  lastCoopSyncTs = Date.now();
-  app.cloud.syncRoom(app.roomCode, payload)
-    .then((res) => {
-      if (res && res.ok && res.world) {
-        if (app.plugin && typeof app.plugin.applyWorld === 'function') {
-          app.plugin.applyWorld(res.world);
-          app.state = app.plugin.getState();
-        }
-        coopSyncWarned = false;
-      } else if (!coopSyncWarned && res && res.ok === false && res.error !== 'world_not_active') {
-        coopSyncWarned = true;
-        console.warn('[main] 世界同步被拒绝', res.error);
-      }
-    })
-    .catch((e) => {
-      if (!coopSyncWarned) {
-        coopSyncWarned = true;
-        console.warn('[main] 世界同步失败', e);
-      }
-    })
-    .then(() => { syncInFlight = false; }); // 无论成功失败都解锁，保证下一条能发出
-  return true;
-}
-
-function startCoopSync() {
-  stopCoopSync();
-  coopSyncWarned = false;
-  syncInFlight = false;
-  lastCoopSyncTs = 0;
-  syncCoopWorld('start');
-  // 120ms 巡检：有事件就发，无事件走 200ms 心跳节流。在途锁保证不堆积。
-  coopSyncTimer = setInterval(() => syncCoopWorld('tick'), 120);
-}
-
-function stopCoopSync() {
-  if (coopSyncTimer) clearInterval(coopSyncTimer);
-  coopSyncTimer = null;
-  syncInFlight = false;
 }
 
 async function startCoop(asHost, startOnly) {
   const isHost = (typeof asHost === 'boolean') ? asHost : (app.myRole === 'host');
   // seed 由「房间短码 + 回合」推导，两端完全一致 => 词池/摆词序列一致（确定性根基）
   const seed = String(app.roomCode || 'FS') + '#' + (lastRoomRound || 1);
-  await startMode(coopModeId(), {
+  await startMode(COOP_MODE_ID, {
     roomId: app.roomCode,
     round: lastRoomRound,
     difficulty: app.difficulty,
@@ -962,31 +802,19 @@ async function startCoop(asHost, startOnly) {
     startOnly: !!startOnly
   });
 
-  if (app.transport === 'lockstep' && app.lockstep) {
-    // 帧同步：把每个网络帧的输入交给确定性 plugin 推进逻辑。
-    // 只注册一次（每次 startCoop 覆盖上一次引用，不会重复叠加）。
-    app.lockstep.setLogicHandler((actionList, frameId) => {
-      if (!app.plugin || typeof app.plugin.onFrame !== 'function') return;
-      app.plugin.onFrame(actionList, 34); // gameTick=33ms，逻辑帧步长用 34 对齐
-      app.state = app.plugin.getState();
-    });
-    return; // 帧同步不需要旧的云函数轮询同步
-  }
-
-  // —— 降级模式：旧事件同步 ——
-  if (!isHost && lastRoomState && lastRoomState.world &&
-      app.plugin && typeof app.plugin.applyWorld === 'function') {
-    app.plugin.applyWorld(lastRoomState.world);
+  // 帧同步：把每个网络帧的输入交给确定性 plugin 推进逻辑。
+  // 只注册一次（每次 startCoop 覆盖上一次引用，不会重复叠加）。
+  app.lockstep.setLogicHandler((actionList, frameId) => {
+    if (!app.plugin || typeof app.plugin.onFrame !== 'function') return;
+    app.plugin.onFrame(actionList, 34); // gameTick=33ms，逻辑帧步长用 34 对齐
     app.state = app.plugin.getState();
-  }
-  if (!startOnly) startCoopSync();
+  });
 }
 
 function leaveRoom() {
   if (roomWatcher) { try { roomWatcher.close(); } catch (e) {} roomWatcher = null; }
   stopRoomPolling();
-  stopCoopSync();
-  if (app.transport === 'lockstep' && app.lockstep && app.lockstep.getState().gameStart) {
+  if (app.lockstep && app.lockstep.getState().gameStart) {
     app.lockstep.endGame();
   }
   if (app.lockstep) app.lockstep.reset();
@@ -1276,11 +1104,11 @@ function loop(ts) {
   lastTs = ts;
 
   // 推进玩法：
-  // - 帧同步模式：逻辑推进完全由 lockstep.update() 的消费帧驱动，走确定性 onFrame。
+  // - 联机双人：逻辑推进完全由 lockstep.update() 的消费帧驱动，走确定性 onFrame。
   //   绝不能在这里再调 plugin.tick(dt)，否则两端各按本地时间多推进一步 => 分叉。
-  // - 降级/单人：本机按 dt 实时推进。
+  // - 单人：本机按 dt 实时推进。
   if (app.screen === 'game' && app.plugin) {
-    if (app.netMode && app.transport === 'lockstep' && app.lockstep) {
+    if (app.netMode && app.lockstep) {
       app.lockstep.update();
     } else {
       app.plugin.tick(dt);
