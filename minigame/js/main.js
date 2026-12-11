@@ -187,13 +187,13 @@ function onLockRoomInfo(info) {
     app.myRole = seat === 0 ? 'host' : 'guest';
     app.hostClientId = app.lockstep.getHostClientId();
     app.peerId = list.length >= 2 ? 'peer' : null;
-    // 官方成员列表带 isReady：房主据此判断能否开始
+    // 官方成员列表带 isReady：房主据此判断能否开始。
+    // getMembers() 已按 role 归一为 [房主, 队友]，两端顺序一致，不会串位。
     const members = app.lockstep.getMembers();
     app.allReady = app.lockstep.isAllReady();
     app.memberReady = [!!(members[0] && members[0].isReady), !!(members[1] && members[1].isReady)];
-    const me = members.find((m) => m.clientId === app.lockstep.getState().selfClientId);
-    if (me) app.myReady = me.isReady;
-    console.log('[main] 房间成员/准备状态', JSON.stringify(members));
+    app.myReady = app.lockstep.isMyReady();
+    console.log('[main] 房间成员/准备状态', JSON.stringify(members), 'myReady=' + app.myReady);
   }
 }
 
@@ -671,14 +671,21 @@ function togglePause() {
 
 // ---------- 联网房间（云开发） ----------
 /** 官方准备机制：两端都 ready 后，房主才能开始（对应官方 demo room.js） */
+let readyToggling = false;
 function toggleReady() {
   if (!app.netMode || !app.lockstep || !requireLockstep()) return;
-  app.myReady = !app.myReady;
-  app.lockstep.ready(app.myReady).then(() => {
-    app.lockstep.getRoomInfo(); // 立即回拉，更新双方准备状态
+  if (readyToggling) return; // 防连点：一次 ready 请求未回前忽略后续点击
+  const next = !app.myReady;
+  readyToggling = true;
+  app.lockstep.ready(next).then(() => {
+    // 服务端已确认，本机立即显示目标状态；稍后再回拉纠正，
+    // 避免 updateReadyStatus 尚未生效时立刻回拉读到旧值把状态又翻回去。
+    app.myReady = next;
+    setTimeout(() => { app.lockstep.getRoomInfo(); }, 400);
   }).catch(() => {
-    app.myReady = !app.myReady; // 失败回滚
     toast('准备状态同步失败，请重试');
+  }).then(() => {
+    readyToggling = false;
   });
 }
 
@@ -846,11 +853,20 @@ async function pollRoom(code) {
 
 function startRoomPolling(code) {
   stopRoomPolling();
-  pollRoom(code); // 立即拉一次：队友刚加入时房主要尽快拿到成员数
+  refreshLockRoomReady(); // 立即拉一次帧同步房间信息（准备状态的唯一来源）
+  pollRoom(code); // 云函数房间短码状态：队友刚加入时房主要尽快拿到成员数
   roomPollTimer = setInterval(() => {
     if (!app.roomCode || app.roomCode !== code) { stopRoomPolling(); return; }
+    refreshLockRoomReady();
     pollRoom(code);
   }, 600);
+}
+
+/** 准备状态来自帧同步房间成员（官方 memberList），必须定期主动回拉；
+ *  onRoomInfoChange 在真机上并非每次都及时触发，单靠回调会「点了不更新」。 */
+function refreshLockRoomReady() {
+  if (!app.netMode || !app.lockstep || app.screen !== 'room') return;
+  app.lockstep.getRoomInfo();
 }
 
 function stopRoomPolling() {

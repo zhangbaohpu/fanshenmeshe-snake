@@ -30,6 +30,7 @@
 - 网络只传**方向输入**（每帧 `{p, a}`）和**房主控制帧**（`{p:0,id,e:'CTRL',c}`），不搬蛇的位置、词池、分数
 - 两端用**相同 seed**（`房间短码#回合`）+ **相同确定性逻辑**推进，状态天然一致
 - 开局按**微信官方 demo 的顺序**：两端各自点「准备」→ 房主看到双方 ready 后点开始 → 广播 `START`（只带 msg，不塞自定义字段）→ 两端各自 `startGame()` 收帧
+- **准备状态同步**：唯一来源是帧同步房间成员 `memberList.isReady`（官方 `updateReadyStatus` 写入）。`getRoomInfo()` 返回 `{data:{roomInfo}}` 需正确解包；成员按 `role=1 房主 / role=0 队友` 归一为固定顺序，本机 `myReady` 按 `clientId` 判定，避免两端顺序不同导致串位。房间页 600ms 主动回拉 `getRoomInfo()`，不依赖 `onRoomInfoChange` 回调是否及时触发；点准备后延迟 400ms 回拉，防止读到未生效的旧状态
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
@@ -115,7 +116,7 @@ minigame/
 ├── openDataContext/index.js      微信官方好友榜（独立域）
 ├── cloudfunctions/               12 个云函数
 ├── assets/audio/                 BGM 与音效
-└── .test/                        22 套回归测试
+└── .test/                        24 套回归测试
 ```
 
 ---
@@ -127,11 +128,12 @@ cd minigame
 for f in .test/*.js; do node "$f" || break; done
 ```
 
-23 套测试，重点：
+24 套测试，重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
 - `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言（57 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
+- `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
 
 ---

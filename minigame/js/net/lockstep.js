@@ -81,9 +81,26 @@ function createLockstep() {
   let hBroadcast = null, hDisconnect = null, hLogout = null;
   let hNetwork = null, hShow = null;
 
+  /**
+   * 统一房间信息解析：官方两种来源结构不同，必须都还原成含 memberList 的裸对象。
+   * - onRoomInfoChange 回调：{ memberList: [...] }（裸对象）
+   * - getRoomInfo() 返回：  { data: { roomInfo: { memberList: [...] } } }
+   * 之前只取 res.data，导致 getRoomInfo 结果多套一层 roomInfo -> memberList 读空，
+   * 表现就是「点准备后双方状态全变回未准备」。
+   */
+  function normalizeRoomInfo(res) {
+    if (!res) return null;
+    if (Array.isArray(res.memberList) || Array.isArray(res.members)) return res;
+    if (res.data) {
+      if (res.data.roomInfo) return res.data.roomInfo;
+      if (Array.isArray(res.data.memberList) || Array.isArray(res.data.members)) return res.data;
+    }
+    return null;
+  }
+
   function bindServerEvents() {
     hSyncFrame = onSyncFrame.bind(null);
-    hRoomInfo = (res) => { roomInfo = (res && res.data) || res || null; emit('roomInfo', roomInfo); };
+    hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
     hGameStart = () => { gameStart = true; emit('gameStart'); };
     hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; emit('gameEnd'); };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
@@ -250,15 +267,30 @@ function createLockstep() {
     getHostClientId() { return hostClientId || selfClientId || 0; },
     isHost() { return mySeat === 0; },
 
-    /** 官方 memberList：两端都 isReady 房主才能开始（见官方 demo room.js） */
+    /**
+     * 官方 memberList：两端都 isReady 房主才能开始（见官方 demo room.js）。
+     * role=1 是房主(owner)、role=0 是队友(partner)；memberList 在两个端上的顺序
+     * 不保证一致，所以对外统一按 role 归一到 [房主, 队友]，杜绝准备状态串位。
+     */
     getMembers() {
       const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
-      return list.map((m) => ({
+      const mapped = list.map((m) => ({
         clientId: m && m.clientId,
         role: m && m.role,
         isReady: !!(m && m.isReady),
         nickName: m && (m.nickName || m.nickname) || ''
       }));
+      const owner = mapped.find((m) => m.role === 1);
+      const partner = mapped.find((m) => m.role === 0) ||
+        mapped.find((m) => !owner || m.clientId !== owner.clientId);
+      const ordered = [];
+      if (owner) ordered.push(owner);
+      if (partner) ordered.push(partner);
+      // 未知 role 的成员补在后面，保证不丢数据
+      mapped.forEach((m) => {
+        if (ordered.indexOf(m) < 0) ordered.push(m);
+      });
+      return ordered;
     },
 
     isAllReady() {
@@ -266,10 +298,17 @@ function createLockstep() {
       return list.length >= 2 && list.every((m) => m.isReady);
     },
 
+    /** 本机准备状态：按 clientId 匹配，不依赖数组顺序 */
+    isMyReady() {
+      const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
+      const me = list.find((m) => m && m.clientId === selfClientId);
+      return !!(me && me.isReady);
+    },
+
     getRoomInfo() {
       if (!inited) return Promise.resolve(null);
       return Promise.resolve(server.getRoomInfo()).then((res) => {
-        const info = (res && res.data) || res || null;
+        const info = normalizeRoomInfo(res);
         roomInfo = info;
         emit('roomInfo', info);
         return info;
