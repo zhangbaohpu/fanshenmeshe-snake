@@ -290,5 +290,18 @@ const roomFn = sandbox.exports.main;
   ok(/D\.button\('roomInvite'/.test(screens), '房间页渲染「邀请好友加入」按钮');
   ok(/showShareMenu/.test(main), '开启右上角转发菜单');
 
+  console.log('[11] 结算兜底：事件丢了也要能进结算页（再来两局不进结算的回归）');
+  ok(/function settleRound/.test(main) && /app\.roundSettled/.test(main),
+    '结算收敛到幂等的 settleRound（同一回合只结算一次）');
+  ok(/settleRound\(app\.plugin\.settle \? app\.plugin\.settle\(\) : null, 'loop'\)/.test(main),
+    '主循环在 over 为真时补结算（onGameOver 事件丢失也能进结算页）');
+  ok(/st\.over && !st\.started && \(st\.stepCount \|\| 0\) > 0/.test(main),
+    '兜底条件要求「真的打完过」，避免开局瞬间误判结算');
+  ok(/try \{\s*stepLoop\(ts\);\s*\} catch \(e\)/.test(main) && /function stepLoop\(ts\)/.test(main),
+    '主循环包 try/catch：任何一帧抛错都不再断掉 rAF 链（断链会表现为卡死+无法结算）');
+  ok(/function loop\(ts\)[\s\S]{0,500}requestAnimationFrame\(loop\)/.test(main),
+    'requestAnimationFrame 在 try/catch 之外重新排程');
+  ok(/app\.roundSettled = false/.test(main), '新回合/离房会重置结算标记');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -64,6 +64,7 @@ const app = {
   cloudLastSyncError: '',
   teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
   inviteRoom: null,         // 分享卡片带来的房间号（query.room）
+  roundSettled: false,      // 本回合是否已结算（主循环兜底用，防重复结算）
   openDataReady: false,
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
   lockstepReady: false,    // 当前传输是否就绪
@@ -752,28 +753,49 @@ function bindEvents() {
   // 之前在这里串行 await 存档 + 云上报 + 刷新三个云函数，网络慢时结算页要等
   // 几百毫秒到几秒才出现，表现为「游戏结束后卡顿一下」。现在这些操作都放到
   // 后台执行，不阻塞渲染；结算页只依赖同步可得的 lastRecord / profile.best。
-  bus.on('onGameOver', (p) => {
-    app.lastRecord = p.record;
-    // 最高分内存值立即更新，结算页 BEST 不必等后台刷新。
-    // 单人/组队分开：组队分数只进「组队明细」，不污染个人最高分。
-    if (app.profile) {
-      if (p.record.modeId === 'coop_online') {
-        app.profile.coopBest = Math.max(app.profile.coopBest || 0, p.record.score || 0);
-      } else {
-        app.profile.best = Math.max(app.profile.best || 0, p.record.score || 0);
-      }
+  bus.on('onGameOver', (p) => settleRound(p && p.record, 'event'));
+}
+
+/**
+ * 结算（事件驱动 + 状态兜底，幂等）。
+ *
+ * 只靠 onGameOver 事件有个隐患：事件在「再来一局 / 多局连打」时若因任何原因没被
+ * 处理（旧插件实例、异常打断），玩家就会永远停在棋盘上出不来 —— 真机已复现
+ * 「重来两局后失败不进结算」。所以主循环里还有一道状态判定：
+ * plugin.isOver() 为真就补结算一次；`roundSettled` 保证同一回合只结算一次。
+ */
+function settleRound(record, source) {
+  if (!record) return;
+  if (app.roundSettled) return;
+  // onGameOver 事件是权威的（只在真正全灭时发出），任何页面都接受；
+  // 主循环兜底只允许在棋盘页触发，避免误判把玩家从别的页面拽走。
+  if (source === 'loop' && app.screen !== 'game') return;
+  app.roundSettled = true;
+  console.log('[main] 结算触发 source=' + (source || 'event') +
+    ' mode=' + (record.modeId || '?') + ' score=' + (record.score || 0));
+
+  app.lastRecord = record;
+  // 最高分内存值立即更新，结算页 BEST 不必等后台刷新。
+  // 单人/组队分开：组队分数只进「组队明细」，不污染个人最高分。
+  if (app.profile) {
+    if (record.modeId === 'coop_online') {
+      app.profile.coopBest = Math.max(app.profile.coopBest || 0, record.score || 0);
+    } else {
+      app.profile.best = Math.max(app.profile.best || 0, record.score || 0);
     }
-    app.cloudLastSyncOk = null;      // 结算页显示「同步中」，完成后变成功/失败
-    app.cloudLastSyncError = '';
-    app.teamRankReport = null;
-    app.state = app.plugin.getState();
-    switchScreen('result');
-    // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
-    if (app.netMode && app.lockstep) {
-      app.lockstep.endGame(); // 结束帧同步对局（幂等）
-    }
-    persistGameOver(p.record);
-  });
+  }
+  app.cloudLastSyncOk = null;      // 结算页显示「同步中」，完成后变成功/失败
+  app.cloudLastSyncError = '';
+  app.teamRankReport = null;
+  try {
+    if (app.plugin) app.state = app.plugin.getState();
+  } catch (e) { console.warn('[main] 结算时读状态失败', e); }
+  switchScreen('result');
+  // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
+  if (app.netMode && app.lockstep) {
+    app.lockstep.endGame(); // 结束帧同步对局（幂等）
+  }
+  persistGameOver(record);
 }
 
 /**
@@ -1082,6 +1104,7 @@ async function startMode(id, config) {
   if (id !== COOP_MODE_ID) await loadWordBank();
   app.plugin = plugin;
   bus.emit('__reset'); // 通知系统清状态
+  app.roundSettled = false; // 新回合重新允许结算
   Particles.clear();
   plugin.init(config);
   app.state = plugin.getState();
@@ -1538,6 +1561,7 @@ function leaveRoom() {
   activeFrameRound = 0;
   initializedRound = 0;
   coopStartingPromise = null;
+  app.roundSettled = false;
   app.roomCreating = false;
   if (app.lockstep) {
     const st = app.lockstep.getState();
@@ -1878,6 +1902,17 @@ function toast(msg) { app.toastText = msg; app.toastUntil = Date.now() + 1800; }
 
 // ---------- 主循环 ----------
 function loop(ts) {
+  // 整个循环体包 try/catch：任何一处抛错（玩法/渲染/网络回调）都只丢掉这一帧，
+  // 绝不能把 requestAnimationFrame 链断掉 —— 断了就是「画面卡死、也没法结算」。
+  try {
+    stepLoop(ts);
+  } catch (e) {
+    console.warn('[main] 主循环异常（已跳过本帧，继续渲染）', e);
+  }
+  requestAnimationFrame(loop);
+}
+
+function stepLoop(ts) {
   // 部分真机/调试器的 rAF 回调不传时间戳：ts 为 undefined 会让 dt = NaN，
   // 导致 tick 的 while(acc >= tickMs) 永远不成立，表现为「画面正常但蛇不动」。
   if (typeof ts !== 'number' || !isFinite(ts)) ts = Date.now();
@@ -1896,6 +1931,12 @@ function loop(ts) {
       app.plugin.tick(dt);
     }
     app.state = app.plugin.getState();
+    // 结算兜底：事件（onGameOver）万一丢了，也不让玩家卡在棋盘上出不来。
+    // 约束：联网双人 + 真的打完过（stepCount>0）+ 未结算过，避免开局瞬间误判。
+    const st = app.state || {};
+    if (app.netMode && st.over && !st.started && (st.stepCount || 0) > 0 && !app.roundSettled) {
+      settleRound(app.plugin.settle ? app.plugin.settle() : null, 'loop');
+    }
   }
   Particles.update(dt);
   app.particles = Particles.get();
@@ -1904,8 +1945,6 @@ function loop(ts) {
   D.beginFrame();
   render();
   D.endFrame();
-
-  requestAnimationFrame(loop);
 }
 
 function render() {
