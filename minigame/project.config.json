@@ -53,6 +53,14 @@
       {
         "value": "pages",
         "type": "folder"
+      },
+      {
+        "value": ".test",
+        "type": "folder"
+      },
+      {
+        "value": "tools",
+        "type": "folder"
       }
     ],
     "include": []

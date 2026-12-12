@@ -21,7 +21,7 @@ const vm = require('vm');
 const ROOT = path.resolve(__dirname, '..');
 
 // ---------------- 内存版云数据库（与 .test/cloud-sync-sim.js 同构） ----------------
-let fakeNow = 1_000_000;
+let fakeNow = 1000000;
 const REAL_T0 = Date.now();   // 云端时钟 = 基准 + 真实流逝时间
 
 function setPath(obj, dotted, value) {
@@ -139,7 +139,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------- 场景 ----------------
 async function scenario(label, opts) {
-  fakeNow = 1_000_000;
+  fakeNow = 1000000;
   db.docs.length = 0;
   warmed.sync = warmed.room = false;
   stats.calls = stats.syncCalls = stats.roomCalls = 0;

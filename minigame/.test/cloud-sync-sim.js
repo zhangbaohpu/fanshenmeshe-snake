@@ -29,7 +29,7 @@ function ok(cond, msg) {
 // ------------------------------------------------------------------
 // 内存版云数据库 + 可控时钟，真实加载两个云函数源码
 // ------------------------------------------------------------------
-let fakeNow = 1_000_000;
+let fakeNow = 1000000;
 
 function setPath(obj, dotted, value) {
   const parts = String(dotted).split('.');
@@ -360,7 +360,7 @@ async function main() {
     call: async (name, data) => {
       // 故意让 probe 一直「看到开局、且 ended 还没落库」的最坏情况
       if (name === 'sync' && data.action === 'probe') {
-        return { ok: true, started: true, round: 7, startAt: 1_000_000, tickMs: 100, inputDelay: 1, serverNow: 1_000_000 };
+        return { ok: true, started: true, round: 7, startAt: 1000000, tickMs: 100, inputDelay: 1, serverNow: 1000000 };
       }
       return { ok: true, started: false };
     }
