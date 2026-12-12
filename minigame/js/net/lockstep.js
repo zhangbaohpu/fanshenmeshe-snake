@@ -295,7 +295,22 @@ function createLockstep() {
     // startGame() 返回成功只是「本地发起」，两者必须区分，否则 recv:0 时诊断会误报 start:1 假象。
     hGameStart = () => { gameStart = true; serverStarted = true; sdkGameEnded = false; stopStartWatchdog(); startHeartbeat(); emit('gameStart'); };
     // 服务端已结束对局：SDK 内部已经执行过 stopLockStep，标记下来防止重复 stop。
-    hGameEnd = () => { gameStart = false; frameStart = false; activeRound = 0; sdkGameEnded = true; stopHeartbeat(); emit('gameEnd'); };
+    // 同时清掉上一局的开局标志：否则「再来一局」会被 startGame 里的
+    // 「服务端已在下帧」短路，新回合根本不会调用 SDK（真机表现：画面完全不动）。
+    hGameEnd = () => {
+      gameStart = false;
+      frameStart = false;
+      activeRound = 0;
+      sdkGameEnded = true;
+      serverStarted = false;
+      startAccepted = false;
+      alreadyStarted = false;
+      hasSetStart = false;
+      receivedFrames = 0;
+      frames.length = 0;
+      stopHeartbeat();
+      emit('gameEnd');
+    };
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
     // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
     hBroadcast = (res) => {
@@ -769,6 +784,9 @@ function createLockstep() {
       // 服务端已经在下帧（startPercent=0：对端先调用了 startGame）——本机绝不能再调。
       // 重复调用可能返回「房间状态异常」类错误码，而错误码会把本地已正常的会话回滚，
       // 反而把一端弄成不动。直接采用现状：只认领回合号与心跳，不动帧缓冲。
+      //
+      // 【注意】这条短路依赖 endGame/onGameEnd 把上一局的 serverStarted/receivedFrames
+      // 清干净，否则「再来一局」会被误判成"服务端已在下帧"而跳过 startGame（整局不动）。
       if (serverStarted || frameStart) {
         activeRound = r || activeRound;
         gameStart = true;
@@ -796,7 +814,20 @@ function createLockstep() {
       // 进串行队列：一般不会与房间生命周期并发，但保证 startGame 不会插在
       // 上一次 endGame/leaveRoom 中间（真机快速点「开始」时可能发生）。
       startCallCount++;
-      return sdkChain(() => Promise.resolve(server.startGame()), 'startGame').then((res) => {
+      // 上一局是走 endGame 结束的（SDK 内部已 stopLockStep）：官方 API 提供 restart()
+      // 专门用于「游戏结束后在同一房间重开」。先 restart 再 startGame，避免新回合
+      // 其实开不出帧；restart 不存在/失败时不影响后续 startGame。
+      const needRestart = sdkGameEnded && typeof server.restart === 'function';
+      const pre = needRestart
+        ? sdkChain(() => Promise.resolve(server.restart()), 'restart').then(() => {
+          sdkGameEnded = false;
+          return null;
+        }).catch((e) => {
+          console.warn('[lockstep] restart 失败，继续 startGame', e);
+          return null;
+        })
+        : Promise.resolve(null);
+      return pre.then(() => sdkChain(() => Promise.resolve(server.startGame()), 'startGame')).then((res) => {
         // 帧通道在开局瞬间才真正建立：这是鸿蒙注册 onSyncFrame 的最后一个时机，
         // 开局成功后立刻补绑一次（已绑定的不会重复绑）。
         bindServerEvents('after-startGame');
@@ -899,6 +930,14 @@ function createLockstep() {
       gameStart = false;
       frameStart = false;
       activeRound = 0;
+      // 清掉"上一局"的残留状态：serverStarted/receivedFrames 若留在下一局，
+      // 「再来一局」会被当成"服务端已在下帧"而跳过 startGame（整局不动）。
+      serverStarted = false;
+      startAccepted = false;
+      alreadyStarted = false;
+      hasSetStart = false;
+      receivedFrames = 0;
+      frames.length = 0;
       stopStartWatchdog();
       stopHeartbeat();
       if (!inited) return Promise.resolve(null);
@@ -986,6 +1025,8 @@ function createLockstep() {
         uploadOkCount, uploadFailCount, uploadErrText,
         frameChannelBroken, uploadConsecutiveFail,
         noFrameRecoverCount, noFrameErrText, isLogout, isDisconnect,
+        // 诊断：帧缓冲长度 / 是否在重连 / 是否处于"SDK 会话已结束"状态
+        bufferedFrames: frames.length, reconnecting, hasSetStart,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },

@@ -46,7 +46,7 @@ function makeServer(log) {
   return {
     gates,
     init() { return Promise.resolve({}); },
-    onSyncFrame(fn) { this._syncFrame = fn; }, onRoomInfoChange() {}, onGameStart() {},
+    onSyncFrame(fn) { this._syncFrame = fn; }, onRoomInfoChange() {}, onGameStart(fn) { this._gameStart = fn; },
     onGameEnd(fn) { this._gameEnd = fn; },
     onBroadcast() {}, onDisconnect() {},
     onLogout(fn) { this._logout = fn; }, onNetworkChange() {}, onShow() {},
@@ -57,6 +57,8 @@ function makeServer(log) {
     updateReadyStatus() { return Promise.resolve({}); },
     getLastRoomInfo() { return Promise.resolve({}); },
     startGame() { log.calls.push('startGame'); return Promise.resolve({ errCode: 0 }); },
+    // 官方 API：游戏结束后在同一房间重开帧同步
+    restart() { log.calls.push('restart'); return Promise.resolve({ errCode: 0 }); },
     uploadFrame() {}, broadcastInRoom() {},
     endGame: gated('endGame', {}),
     logout() { log.calls.push('logout'); return Promise.resolve({}); },
@@ -87,6 +89,8 @@ function makeClient(server, extraGlobals) {
 
 /** 等待若干毫秒（用于看门狗定时自愈测试） */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** 让 Promise 链（sdkChain/withTimeout）跑完几轮微任务 */
+async function flushTicks() { for (let i = 0; i < 8; i++) await sleep(0); }
 
 async function main() {
   console.log('[1] 生命周期严格串行：createRoom → endGame → leaveRoom → createRoom');
@@ -595,6 +599,47 @@ async function main() {
   ok(/Cannot read properties of undefined/.test(broken21[0].err), '事件带上原始错误');
   ls21.reset();
   ok(ls21.getState().frameChannelBroken === false, 'reset 后重新判定（新房间可能恢复）');
+
+  console.log('\n[22] 再来一局：round 2 必须真的调用 startGame（旧 bug：被"服务端已开局"短路）');
+  const log22 = { calls: [] };
+  const server22 = makeServer(log22);
+  const ls22 = makeClient(server22, {});
+  ls22.init();
+  await ls22.login();
+  const pCreate22 = ls22.createRoom();
+  await flushTicks();
+  server22.gates.createRoom.resolve();
+  await pCreate22;
+  ls22.startGame(1);
+  await flushTicks();
+  // 模拟服务端真的开局并下帧（serverStarted / receivedFrames 被打上）
+  if (server22._gameStart) server22._gameStart();
+  if (server22._syncFrame) {
+    server22._syncFrame({ frameId: 1, actionList: [] });
+    server22._syncFrame({ frameId: 2, actionList: [] });
+    server22._syncFrame({ frameId: 3, actionList: [] });
+  }
+  const st1 = ls22.getState();
+  ok(st1.serverStarted === true && st1.receivedFrames >= 3, '第一局：已开局且收到帧');
+
+  const pEnd22 = ls22.endGame();
+  await flushTicks();
+  server22.gates.endGame.resolve();
+  await pEnd22;
+  const st2 = ls22.getState();
+  ok(st2.serverStarted === false && st2.receivedFrames === 0 && st2.bufferedFrames === 0,
+    'endGame 清掉上一局的 srv/recv/帧缓冲（否则下一局被误判成"已在下帧"）');
+
+  const beforeStart = log22.calls.filter((c) => c === 'startGame').length;
+  ls22.startGame(2);
+  await flushTicks();
+  const afterStart = log22.calls.filter((c) => c === 'startGame').length;
+  ok(afterStart >= beforeStart + 1, '再来一局（round 2）真的调用了 SDK startGame');
+  ok(ls22.getState().startSkipCount === 0, '没有被"服务端已开局"短路（skip 计数不增长）');
+  const rsIdx = log22.calls.indexOf('restart');
+  const sgIdx = log22.calls.lastIndexOf('startGame');
+  ok(rsIdx >= 0 && rsIdx < sgIdx, '上局是 endGame 结束的：先 restart 再 startGame');
+  ls22.destroy();   // 清掉心跳/看门狗定时器，避免测试进程挂住
 
   console.log('\n全部通过：' + pass + ' 项断言');
 }

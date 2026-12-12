@@ -191,7 +191,10 @@ function renderNetDiag(app, W, padY) {
     }
   } catch (e) {}
   const line2 = '    frame:' + fs + ' recv:' + rf + ' step:' + step + ' mem:' + mc +
-    ' bc:' + bc + ' to:' + to + ' bind:' + bindFail + ' ' + plat +
+    ' buf:' + (ls && ls.bufferedFrames !== undefined ? ls.bufferedFrames : '-') +
+    ' skip:' + (ls ? (ls.startSkipCount || 0) : '-') +
+    ' rcn:' + (ls && ls.reconnecting ? '1' : '0') +
+    ' bc:' + bc + ' bind:' + bindFail + ' ' + plat +
     ' tr:' + (ls && ls.transport === 'cloud' ? 'cloud' : 'ls');
   D.mono(line1, W / 2, padY + 176, { size: 8, color: C.muted, align: 'center' });
   D.mono(line2, W / 2, padY + 188, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
