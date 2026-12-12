@@ -309,5 +309,21 @@ const roomFn = sandbox.exports.main;
     'requestAnimationFrame 在 try/catch 之外重新排程');
   ok(/app\.roundSettled = false/.test(main), '新回合/离房会重置结算标记');
 
+  console.log('[12] 进房顺序：先到房间页（准备按钮可见），再连帧通道');
+  const joinBody = main.slice(main.indexOf('async function joinRoom'),
+    main.indexOf('async function ensureTransportJoined'));
+  ok(joinBody.indexOf("switchScreen('room')") >= 0 &&
+     joinBody.indexOf('ensureTransportJoined(') >
+       joinBody.indexOf("switchScreen('room')"),
+    'joinRoom 先切房间页再连帧通道（iOS 连不上也不会停在没有准备按钮的大厅）');
+  ok(/app\.joinError/.test(main) && /app\.joinError/.test(screens),
+    '帧通道连接失败的原因显示在房间页');
+  ok(/case 'roomRetryJoin'/.test(main) && /D\.button\('roomRetryJoin'/.test(screens),
+    '房间页提供「重试连接」入口');
+  ok(/function ensureTransportJoined/.test(main) && /if \(!isRetry\)/.test(main),
+    '帧通道连接失败会自动重试一次');
+  ok(/app\.joinError && app\.roomCode/.test(main) && /async function toggleReady/.test(main),
+    '点「准备」时若帧通道未连上，会先重连再继续');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

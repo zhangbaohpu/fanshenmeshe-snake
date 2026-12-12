@@ -65,6 +65,7 @@ const app = {
   teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
   inviteRoom: null,         // 分享卡片带来的房间号（query.room）
   inviteState: '',          // '' | 'joining' | 'retry' | 'failed' | 'pending' | 'joined'
+  joinError: '',            // 进房后连接帧通道失败的原因（房间页显示 + 可重试）
   roundSettled: false,      // 本回合是否已结算（主循环兜底用，防重复结算）
   openDataReady: false,
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
@@ -88,6 +89,7 @@ let roomPollingBusy = false;
 let coopStartingPromise = null;
 let lastRoomRound = null;
 let lastRoomState = null;
+let lastJoinRes = null;   // 最近一次 joinRoom 的云函数结果（重试帧通道连接时复用）
 let initializedRound = 0;   // 已本地初始化到哪一回合（防 watch/轮询重复重置）
 let activeFrameRound = 0;   // 已 startGame 的回合（START 广播幂等）
 // 对称开局兜底：房主只广播 START，正常情况下自己也会收到这条广播并在 onBroadcast 里
@@ -1054,6 +1056,12 @@ function handleTap(tx, ty) {
       leaveRoom(); switchScreen('lobby'); break;
     case 'roomRefresh':
       pollRoom(app.roomCode); toast('已刷新连接状态'); break;
+    case 'roomRetryJoin':
+      // 帧通道连接失败后重试（iOS 首次 joinRoom 偶发「房间未就绪」）
+      if (!app.roomCode) { toast('请先加入房间'); break; }
+      toast('正在重连房间…');
+      ensureTransportJoined(app.roomCode, lastJoinRes, true);
+      break;
     case 'roomInvite':
       shareRoom(); break;
     case 'teamRankRefresh':
@@ -1207,9 +1215,15 @@ function togglePause() {
 // ---------- 联网房间（云开发） ----------
 /** 官方准备机制：两端都 ready 后，房主才能开始（对应官方 demo room.js） */
 let readyToggling = false;
-function toggleReady() {
+async function toggleReady() {
   if (!app.netMode || !app.lockstep || !requireLockstep()) return;
   if (readyToggling) return; // 防连点：一次 ready 请求未回前忽略后续点击
+  // 帧通道还没连上（iOS 进房偶发）：先重连，成功后再继续准备
+  if (app.joinError && app.roomCode) {
+    toast('正在重连房间…');
+    const ok = await ensureTransportJoined(app.roomCode, lastJoinRes, true);
+    if (!ok) return;
+  }
   const next = !app.myReady;
   readyToggling = true;
   app.lockstep.ready(next).then(() => {
@@ -1319,62 +1333,98 @@ async function joinRoom() {
   if (!(await ensureLockstep())) return;
   const code = app.roomInput || '';
   if (code.length !== CFG.ROOM.codeLength) { toast('请输入 5 位房间号'); return; }
+  let res = null;
   try {
     // 本机若只能走云端（鸿蒙 / 帧通道坏掉 / 登录降级），要让房间也强制云端：
     // 否则房主那边按平台会算出 lockstep，两端各走一条通道直接连不上。
     const forceCloud = app.transport === 'cloud';
-    const res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat, forceCloud);
-    if (!res || !res.ok) {
-      const err = String((res && res.error) || 'room_not_found');
-      toast('加入失败：' + roomErrorText(err));
-      console.warn('[main] joinRoom 失败', code, err, res);
-      return;
-    }
-    // 通道必须两端一致：房主判定过云端（transportForced）或任一方是鸿蒙 => 整房云端。
-    // 以服务端结论为准，本机平台只作兜底。
-    const wantCloud = res.transport === 'cloud' || res.transportForced === true ||
-      isOhosPlatform(plat) || isOhosPlatform(res.hostPlatform);
-    if (wantCloud && app.transport !== 'cloud') useTransport('cloud');
+    res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat, forceCloud);
+  } catch (e) {
+    const msg = (e && (e.errMsg || e.message)) || String(e);
+    app.joinError = msg;
+    toast('加入失败：' + msg);
+    console.warn('[main] joinRoom 云函数异常', e);
+    return;
+  }
+  if (!res || !res.ok) {
+    const err = String((res && res.error) || 'room_not_found');
+    app.joinError = roomErrorText(err);
+    toast('加入失败：' + roomErrorText(err));
+    console.warn('[main] joinRoom 失败', code, err, res);
+    return;
+  }
+  // 通道必须两端一致：房主判定过云端（transportForced）或任一方是鸿蒙 => 整房云端。
+  // 以服务端结论为准，本机平台只作兜底。
+  const wantCloud = res.transport === 'cloud' || res.transportForced === true ||
+    isOhosPlatform(plat) || isOhosPlatform(res.hostPlatform);
+  if (wantCloud && app.transport !== 'cloud') useTransport('cloud');
 
-    app.roomCode = code;
-    app.myRole = 'guest';
-    app.mySeat = 1;
-    app.netMode = true; // 队友端同样强制置位，否则方向输入会被当单人模式丢掉
-    app.mode = 'team';
-    app.peerId = res && res.hostOpenid ? res.hostOpenid : 'host';
-    app.roomProfiles = {
-      host: (res && res.hostProfile) || {},
-      guest: myDisplayProfile() || {}
-    };
-    // 难度统一用房主的，保证两端确定性逻辑一致
-    app.difficulty = (res && res.difficulty) || app.difficulty;
+  // ===== 关键顺序：云函数已经把我算进房间了，先进房间页再连帧通道 =====
+  // 旧实现在这里先 await SDK 进房 / getRoomInfo，iOS 上任何一步慢或失败都会
+  // 停在双人大厅 —— 那里没有「准备」按钮，表现就是「加了房间号却不能开始」。
+  app.roomCode = code;
+  app.myRole = 'guest';
+  app.mySeat = 1;
+  app.netMode = true; // 队友端同样强制置位，否则方向输入会被当单人模式丢掉
+  app.mode = 'team';
+  app.peerId = res && res.hostOpenid ? res.hostOpenid : 'host';
+  app.roomProfiles = {
+    host: (res && res.hostProfile) || {},
+    guest: myDisplayProfile() || {}
+  };
+  // 难度统一用房主的，保证两端确定性逻辑一致
+  app.difficulty = (res && res.difficulty) || app.difficulty;
+  // 不自动 ready：队友进房后自己点「准备」
+  lastRoomRound = 0;
+  lastRoomState = null;
+  initializedRound = 0;
+  activeFrameRound = 0;
+  app.myReady = false;
+  app.allReady = false;
+  app.memberReady = [false, false];
+  app.joinError = '';
+  lastJoinRes = res;
+  switchScreen('room');
+  watchRoom(code);
+  syncMyRoomProfile();
+  toast('已加入房间');
+  // 帧通道连接放到房间页之后，失败会在房间页显示原因 + 重试按钮
+  await ensureTransportJoined(code, res);
+}
+
+/** 进房后连接帧通道：可重试；失败不把玩家赶出房间页，只在房间里提示并允许重试 */
+async function ensureTransportJoined(code, res, isRetry) {
+  const joined = res || lastJoinRes || {};
+  try {
     if (app.transport === 'cloud') {
       // 云端定帧中转：不需要 accessInfo，绑定房间短码即可
       await app.lockstep.joinRoom();
       if (app.lockstep.bindRoom) app.lockstep.bindRoom(code, false);
     } else {
       // 帧同步：用云端绑定的 accessInfo 加入同一个帧同步房间
-      if (!res.accessInfo) { toast('房间帧同步信息丢失，请让房主重建房间'); return; }
-      await app.lockstep.joinRoom(res.accessInfo);
+      if (!joined.accessInfo) throw new Error('房间帧同步信息丢失，请让房主重建房间');
+      await app.lockstep.joinRoom(joined.accessInfo);
     }
     await app.lockstep.getRoomInfo(); // 拉取成员，判定 seat / 房主 clientId
     app.mySeat = app.lockstep.resolveSeat();
     app.hostClientId = app.lockstep.getHostClientId();
-    // 不自动 ready：队友进房后自己点「准备」
-    // 从 0 开始：若加入的是已开局房间，状态轮询会立刻拉起当前回合
-    lastRoomRound = 0;
-    lastRoomState = null;
-    initializedRound = 0;
-    activeFrameRound = 0;
-    app.myReady = false;
-    app.allReady = false;
-    app.memberReady = [false, false];
-    switchScreen('room');
-    watchRoom(code);
-    syncMyRoomProfile();
-    toast('已加入房间');
+    app.joinError = '';
+    if (app.screen === 'room') refreshLockRoomReady();
+    console.log('[main] 帧通道已连接 room=' + code + ' transport=' + app.transport);
+    return true;
   } catch (e) {
-    toast('加入失败：' + (e.errMsg || e.message || '房间不存在'));
+    const msg = (e && (e.errMsg || e.message)) || String(e);
+    app.joinError = msg;
+    console.warn('[main] 进房后连接帧通道失败', e);
+    if (!isRetry) {
+      // 自动重试一次：iOS 首次 joinRoom 偶发返回「房间未就绪」
+      setTimeout(() => {
+        if (app.roomCode === code && app.joinError) ensureTransportJoined(code, joined, true);
+      }, 1200);
+    } else {
+      toast('连接帧通道失败：' + msg + '（可在房间页点「重试连接」）');
+    }
+    return false;
   }
 }
 
@@ -1473,7 +1523,12 @@ function startRoomPolling(code) {
  *  onRoomInfoChange 在真机上并非每次都及时触发，单靠回调会「点了不更新」。 */
 function refreshLockRoomReady() {
   if (!app.netMode || !app.lockstep || app.screen !== 'room') return;
-  app.lockstep.getRoomInfo();
+  // 帧同步取房间信息在「还没真正进房」时会 reject，这里吞掉：
+  // 进房顺序调整后（先进房间页、再连帧通道）第一次轮询就可能早于 join，
+  // 不 catch 会变成 unhandled rejection。
+  Promise.resolve(app.lockstep.getRoomInfo()).catch((e) => {
+    console.warn('[main] getRoomInfo 失败（稍后重试）', e && (e.errMsg || e.message));
+  });
 }
 
 function stopRoomPolling() {
@@ -1517,7 +1572,11 @@ async function roomStart() {
   // 再卡「双方都要点准备」会出现「点了没反应」（云端通道尤其明显）。
   const rematch = app.screen === 'result' || app.screen === 'roundCloud' || (lastRoomRound || 0) > 0;
   if (!rematch) {
-    await app.lockstep.getRoomInfo();
+    // 取房间信息失败不要让开局流程直接挂掉：isAllReady 会基于上一次快照判断
+    await Promise.resolve(app.lockstep.getRoomInfo()).catch((e) => {
+      console.warn('[main] roomStart 取房间信息失败，沿用上次快照', e && (e.errMsg || e.message));
+      return null;
+    });
     if (!app.lockstep.isAllReady()) {
       toast('请等双方都点「准备」后再开始');
       return;

@@ -47,6 +47,7 @@
 - **再来一局 / 暂停 / 重置**：结算页「再来一局」不再卡「双方都要点准备」（ready 只管第一局；rematch 直接开新回合），点击立即 toast「正在开下一局…」，任何异常都会兜底 toast（旧实现是 fire-and-forget，早退或异常表现为「点了没反应」）；开局面按**房间成员数**校验队友是否还在（不再依赖可能过期的 `peerId`）。暂停/继续/重置仍走房主控制帧，两端同帧生效。**帧同步通道的再来一局**：`endGame`/`onGameEnd` 现在会清掉上一局的 `serverStarted / receivedFrames / 帧缓冲`，并在新回合先调官方 `restart()` 再 `startGame()` —— 旧实现残留的 `serverStarted` 会让新回合被「服务端已在下帧」短路，SDK 根本没为新局开局（真机表现：`calls:1 srv:1 recv:340 frame:0 step:0`，画面完全不动）
 - **未授权也有身份**：没点头像昵称授权时自动生成**随机昵称**（如「沉默的鲸鱼」，按设备持久化）+ 首字色块头像，右上角徽章显示「默认昵称 · 点此设置」，数据中心可「换个昵称」；上报云端时带 `isDefault` 标记 —— 默认名只写进空档案（新玩家上榜不再空白），**不会覆盖已授权的真实昵称**（`submitRound` 与 `teamRank` 双向守护）
 - **分享邀请加入房间**：房间页（房主）点「邀请好友加入 ↗」→ `wx.shareAppMessage({ query: 'room=<码>' })`；对方点卡片进入时由 `parseRoomQuery` 校验（长度 + 字符集，脏参数直接忽略，兼容 query 是字符串的平台差异）并 `inviteToRoom`：切到双人大厅、把 5 位房号填进输入框、自动加入（失败自动重试一次，仍失败会在**大厅显示「加入 XXXX 失败」**并可手动重试）。分享参数在 **`start()` 早期**读取，不会被帧同步登录的慢等待拖掉；冷启动读 `getLaunchOptionsSync`，后台点卡片读 `onShow`；已在房间 / 单人局进行中不打断，只提示邀请码。加入失败按云函数错误码给出中文原因（房间不存在/已满/不能加入自己的房间…）。启动时 `showShareMenu` 打开右上角转发菜单
+- **进房顺序（iOS 加了房间号没有「准备」按钮的修复）**：旧实现 `joinRoom` 里**先连帧通道（SDK joinRoom / getRoomInfo）再切房间页**，iOS 上这一步慢或失败就停在双人大厅 —— 那里没有「准备」按钮，表现成「加了房间号却不能开始」。现在改为：云函数确认入房 → **立刻切房间页**（准备按钮可见）→ 再连接帧通道；连接失败不踢出房间，房间页显示 `帧通道未连接：<原因>` + 「重试连接」按钮，并自动重试一次；点「准备」时若还没连上会先重连再继续。`getRoomInfo` 的 rejection 也全部兜住（进房顺序调整后第一次轮询可能早于 join）
 - **结算兜底（多局连打不进结算的修复）**：结算收敛到幂等的 `settleRound(record, source)` —— `onGameOver` 事件是权威路径；主循环再按状态补一次（`over && !started && stepCount>0 && !roundSettled`），事件万一丢了也不会卡在棋盘上出不来。主循环整体包 `try/catch` + `requestAnimationFrame` 放在 catch 之外：任何一帧抛错只丢这一帧，不会把渲染链断掉（断链的表现就是「画面卡住 + 永远不进结算」）。新回合 / 离房会重置 `roundSettled`
 - **单人 / 组队战绩分开记**：`players.best/totalGames/totalScore/totalWords` **只统计单人**（个人榜、个人最高分）；组队另记 `coopBest/coopGames/coopScore/coopWords`，只作个人在组队里的明细，计入组队榜而不污染个人最高分。本地存档、数据中心、结算页同口径（组队结算显示 `COOP BEST`）
 - **结算落库可观测 + 组队榜修正**：结算页直接显示「云存档 / 组队榜」上报状态与失败原因（不再靠猜「词云空、榜单空」）；`submitRound` 的 `word_stats` 改为**并行写入**（旧实现一条词一次串行 await，词多时会被云函数超时砍在半路 → 词云空）；组队记录在结算时用房间状态**补齐 groupKey/成员**（队友由 probe 抢先起局时可能缺），成员资料按 openid 传，`teamRank` 缺档案时回查 `players` 补昵称头像；上报后 `await` 再刷新榜单
@@ -153,7 +154,7 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 29 套测试（`_` 开头的是手动探针，不进回归），重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）；掉头基准是「已生效方向」而非待生效方向（27 项）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词；一方淘汰不结算（旁观）、连点不反向自杀（29 项）
-- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译 + 再来一局不卡准备/不静默失败 + 分享邀请进房（早期读参数/字符串 query 兼容/自动重试/大厅状态）+ 结算兜底（96 项）
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译 + 再来一局不卡准备/不静默失败 + 分享邀请进房（早期读参数/字符串 query 兼容/自动重试/大厅状态）+ 进房顺序（先房间页再连帧通道/失败可重试）+ 结算兜底（101 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
