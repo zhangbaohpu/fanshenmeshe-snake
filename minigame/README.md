@@ -35,6 +35,7 @@
 - **房间生命周期串行 + 幂等 stop（结束/重建不报错的根因）**：`endGame`→`leaveRoom`→`createRoom` 必须经过串行队列 `sdkChain`，上一个 Promise 落地后才发起下一个。微信 SDK 底层 UDP 引擎在 `endGame` 时内部执行 `stopLockStep`，同一实例 **stop 两次** 会触发 `stopLockStep:fail undefined` → 单例变脏 → 重建房间直接抛 `Cannot read properties of undefined (reading 'stopLockStep')`。双重 stop 的真正来源：服务端 `onGameEnd` 已 stop 一次，业务层 `onGameOver`/离房又各调一次。修复三处：① `endGame` 用 `sdkGameEnded` 标志做幂等，服务端已结束或离房后不再重复 stop；② `leaveRoom` 移除额外 `endGame`（对齐官方 demo，离房只调 `ownerLeaveRoom`/`memberLeaveRoom`）；③ `createRoom` 若命中脏状态错误，自动 `logout`→`login` 重建游戏服务会话并重试一次（依据官方「重连需重新 login」），用户全程无感，不必手动重启小游戏。仍失败才提示重启。错误写入 `getState().lockStepError` 并显示在游戏内诊断条
 - **开局看门狗：温和补发，绝不 logout（队友动房主动的根因）**：真机诊断房主端 `calls:1 err:0 srv:0 recv:0 heal:2`——两端都成功调用 startGame，但房主端一帧没收到、看门狗触发 2 次。根因是上一版看门狗超时后执行 `logout`→`login` 重建会话，而 **微信 SDK 的 `logout` 会把本机踢出帧同步房间**：队友先收到帧解除自己的看门狗、连接完好继续跑；房主端却被 logout 断开，再也收不到帧——正好表现成「队友动、房主不动」。修复：① 看门狗超时后只【温和补发】一次 `startGame`（清本地标志绕过幂等，直接重调 `server.startGame()`；`startPercent=0` 下幂等安全），**绝不 logout/login、保持房间与 UDP 连接原样**；② 超时从 3s 延长到 6s，给真机 UDP 首帧留足时间；③ 会话重建 `rebuildSession`（logout→login）只保留给 `createRoom` 命中 stopLockStep 脏状态的场景（那时还没进房间）；④ 官方要求 `onLogout` 后重新 `login`，收到 `onLogout` 立即重连，`doReconnect` 在无 accessInfo 时也 login。诊断条 `heal:`=补发次数、`calls:`=startGame 实际调用次数（heal 涨但 calls 不变=补发被挡）
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
+- **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
 - 断线自动重连，靠 `maxFrameId` 补帧追平
@@ -119,7 +120,7 @@ minigame/
 ├── openDataContext/index.js      微信官方好友榜（独立域）
 ├── cloudfunctions/               12 个云函数
 ├── assets/audio/                 BGM 与音效
-└── .test/                        26 套回归测试
+└── .test/                        27 套回归测试
 ```
 
 ---
@@ -131,7 +132,7 @@ cd minigame
 for f in .test/*.js; do node "$f" || break; done
 ```
 
-26 套测试，重点：
+27 套测试，重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
 - `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言（57 项）
@@ -140,6 +141,7 @@ for f in .test/*.js; do node "$f" || break; done
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
 - `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建（46 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
+- `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖（22 项）
 
 ---
 

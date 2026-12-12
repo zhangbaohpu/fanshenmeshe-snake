@@ -88,13 +88,16 @@ async function start() {
   bindEvents();
   bindInput();
 
-  // 用户头像昵称：已授权则静默读取；拿到后上报云端供排行榜展示
-  UserProfile.setChangeListener((p) => {
+  // 用户头像昵称：优先从云端恢复（删掉小游戏重进不用重新授权），
+  // 其次静默读取老授权。只有「主动授权/静默读到」才回写云端，
+  // 「云端恢复」与「头像图片加载完成」仅用于刷新显示，不重复上报。
+  UserProfile.setChangeListener((p, source) => {
     if (!p) return;
-    uploadProfile(p);
-    syncMyRoomProfile();
+    if (source === 'auth' || source === 'silent') uploadProfile(p);
+    if (source === 'auth' || source === 'cloud-restore') syncMyRoomProfile();
   });
-  UserProfile.trySilent().then((p) => { if (p) uploadProfile(p); });
+  // trySilent 内部已 notify('silent') 触发上报，这里不再重复写云端
+  UserProfile.trySilent();
 
   // 先选本地适配器（秒开，不依赖网络）
   app.adapter = LocalAdapter.createLocalAdapter();
@@ -347,6 +350,11 @@ async function refreshData() {
       app.rankList = rank || [];
       app.teamRankList = teamRank || [];
       app.dataSource = 'cloud';
+      // 从云端 players 恢复已授权头像昵称：删除小游戏后重进无需再次授权。
+      // 若本地已有（本次已主动授权/静默读到），云端的旧数据不覆盖它。
+      if (!UserProfile.getProfile() && profile && (profile.nickName || profile.avatarUrl)) {
+        UserProfile.restoreProfile({ nickName: profile.nickName, avatarUrl: profile.avatarUrl });
+      }
       return;
     } catch (e) {
       console.warn('[main] 云端读取失败，回退本地存档', e);
@@ -1269,9 +1277,9 @@ function switchScreen(name) {
  * 且按钮覆盖在首页「授权头像」热区上（设备像素坐标）。
  */
 function authorizeUser() {
-  if (UserProfile.getProfile()) { toast('已获取头像昵称'); return; }
-  // 原生授权按钮已经可见时，直接提示用户点它，避免重复创建
-  if (UserProfile.isButtonAvailable()) { toast('请点击右上角的「授权头像昵称」按钮'); return; }
+  // 允许重复授权：已从云端恢复/已授权时，用户点右上角仍可重新授权覆盖资料。
+  // 原生授权按钮已经可见时，提示用户点它完成覆盖，避免重复创建。
+  if (UserProfile.isButtonAvailable()) { toast('请点击右上角的按钮更新头像昵称'); return; }
   const box = S.userBoxRect();
   const rect = D.hitToScreenRect(box.x, box.y, box.w, box.h);
   UserProfile.requestAuth({
@@ -1280,7 +1288,8 @@ function authorizeUser() {
   }).then((p) => {
     if (p) {
       toast('你好，' + p.nickName);
-      uploadProfile(p).then(() => refreshRankOnly());
+      // 主动授权走 notify('auth') 已上报云端；这里只刷新榜单
+      refreshRankOnly();
       syncMyRoomProfile(); // 已在房间里则立即同步给队友
     }
   });

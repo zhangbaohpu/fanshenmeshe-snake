@@ -19,7 +19,11 @@ exports.main = async (event, context) => {
       totalScore: Number(p.totalScore) || 0,
       totalWords: Number(p.totalWords) || 0,
       firstPlayAt: Number(p.firstPlayAt) || 0,
-      lastPlayAt: Number(p.lastPlayAt) || 0
+      lastPlayAt: Number(p.lastPlayAt) || 0,
+      // 已授权的头像昵称存于 players 集合，冷启动时带回前端恢复展示，
+      // 避免用户删掉小游戏重进后每次都要重新授权。
+      nickName: String(p.nickName || ''),
+      avatarUrl: String(p.avatarUrl || '')
     }
   };
 };

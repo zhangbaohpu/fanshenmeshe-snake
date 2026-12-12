@@ -27,7 +27,7 @@ function getAvatarImage() {
   if (typeof wx === 'undefined' || typeof wx.createImage !== 'function') return null;
   avatarSrc = profile.avatarUrl;
   avatarImage = wx.createImage();
-  avatarImage.onload = function () { if (typeof onChange === 'function') onChange(profile); };
+  avatarImage.onload = function () { if (typeof onChange === 'function') onChange(profile, 'avatar'); };
   avatarImage.onerror = function () { avatarImage = null; };
   avatarImage.src = profile.avatarUrl;
   return avatarImage;
@@ -35,8 +35,29 @@ function getAvatarImage() {
 
 function setChangeListener(fn) { onChange = fn; }
 
-function notify() {
-  if (typeof onChange === 'function') onChange(profile);
+function notify(source) {
+  if (typeof onChange === 'function') onChange(profile, source);
+}
+
+/**
+ * 从云数据库恢复已授权的头像昵称（删除小程序后冷启动时调用）。
+ * 关键：云端 players 集合已存 nickName/avatarUrl，这里注入内存 profile，
+ * 让右上角直接显示，无需用户每次重新授权。source='cloud-restore' 让上层
+ * 不再重复上报（数据本就来自云端），但头像图片仍会按需加载。
+ * @returns {object|null} 恢复的 profile，无有效字段时返回 null
+ */
+function restoreProfile(p) {
+  if (!p || (!p.nickName && !p.avatarUrl)) return null;
+  profile = {
+    nickName: String(p.nickName || '').trim().slice(0, 40),
+    avatarUrl: String(p.avatarUrl || '').trim()
+  };
+  // 新资料可能换了头像，清掉旧图缓存
+  avatarImage = null;
+  avatarSrc = '';
+  console.log('[userProfile] 已从云端恢复头像昵称', profile.nickName);
+  notify('cloud-restore');
+  return profile;
 }
 
 /** 用 wx.getSetting 判断是否已授权，已授权则直接 get */
@@ -54,8 +75,10 @@ function trySilent() {
           success(r) {
             const u = r && r.userInfo;
             if (u && (u.nickName || u.avatarUrl)) {
+              // 云端恢复的资料优先：trySilent 异步返回时不覆盖已恢复的真实头像昵称
+              if (profile && profile.nickName) { resolve(profile); return; }
               profile = u;
-              notify();
+              notify('silent');
               console.log('[userProfile] 已授权，直接读取', u.nickName);
               resolve(profile);
               return;
@@ -97,8 +120,9 @@ function requestAuth(rect) {
       authButton.onTap((res) => {
         const u = res && res.userInfo;
         if (u && (u.nickName || u.avatarUrl)) {
+          // 用户主动点击授权 = 覆盖云端旧资料，允许覆盖当前 profile
           profile = u;
-          notify();
+          notify('auth');
           console.log('[userProfile] 授权成功', u.nickName);
           destroyButton();
           resolve(profile);
@@ -131,6 +155,6 @@ function destroyButton() {
 }
 
 module.exports = {
-  getProfile, getAvatarImage, setChangeListener, trySilent, requestAuth,
+  getProfile, getAvatarImage, setChangeListener, restoreProfile, trySilent, requestAuth,
   showButton, isButtonAvailable, destroyButton
 };

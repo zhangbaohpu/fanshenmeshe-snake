@@ -54,12 +54,11 @@ function renderUserBadge(app) {
   const cx = b.x + 22, cy = b.y + 23, r = 18;
 
   ctx.save();
-  // 未授权时整块加粉色呼吸描边，明确提示这是一处可点的授权入口
-  if (!p) {
-    D.rr(b.x, b.y, b.w, b.h, 23);
-    ctx.fillStyle = 'rgba(244,114,182,.06)'; ctx.fill();
-    ctx.strokeStyle = 'rgba(244,114,182,.55)'; ctx.lineWidth = 1; ctx.stroke();
-  }
+  // 未授权时加粉色呼吸描边强调；已授权（含云端恢复）时用低对比边框，仍可点击更新
+  D.rr(b.x, b.y, b.w, b.h, 23);
+  ctx.fillStyle = p ? 'rgba(34,211,238,.04)' : 'rgba(244,114,182,.06)'; ctx.fill();
+  ctx.strokeStyle = p ? 'rgba(34,211,238,.28)' : 'rgba(244,114,182,.55)';
+  ctx.lineWidth = 1; ctx.stroke();
   // 头像：有图贴图，无图用昵称首字（统一走缓存 + 兜底）
   drawAvatar(cx, cy, r, p || {}, '人');
   ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -70,12 +69,13 @@ function renderUserBadge(app) {
   let label = name;
   if (label.length > 6) label = label.slice(0, 6) + '…';
   D.text(label, b.x + 46, cy - 5, { size: 11, color: p ? N.white : C.magenta, baseline: 'middle' });
-  D.mono(p ? 'PLAYER' : '点此登录', b.x + 46, cy + 10,
+  // 已授权也提示「点击更新」，用户可随时重新授权覆盖头像昵称
+  D.mono(p ? '点击更新' : '点此登录', b.x + 46, cy + 10,
     { size: 8, color: p ? C.muted : C.magenta, baseline: 'middle' });
   ctx.restore();
 
-  // 未授权时注册点击热区（原生授权按钮覆盖同位置，二者不冲突）
-  if (!p) D.button('userAuth', '', b.x, b.y, b.w, b.h, { size: 1, radius: 22 });
+  // 始终注册点击热区：未授权=首次授权，已授权（含云端恢复）=点击更新覆盖
+  D.button('userAuth', '', b.x, b.y, b.w, b.h, { size: 1, radius: 22 });
 }
 
 function userBoxRect() { return USER_BOX; }
