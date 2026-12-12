@@ -334,5 +334,19 @@ const roomFn = sandbox.exports.main;
     'config 暴露客户端版本号');
   ok(/CFG\.VERSION/.test(main), '每帧左下角绘制版本戳（截图即可判断是否旧包）');
 
+  console.log('[14] 收帧看门狗：开局后收不到帧自动重连 + 强制重开');
+  ok(/function armFrameWatchdog/.test(main) && /armFrameWatchdog\(lastRoomRound/.test(main),
+    '开局后自动武装收帧看门狗');
+  ok(/st\.receivedFrames > 0 \|\| st\.frameStart/.test(main),
+    '已经在收帧就不打扰（只处理真正收不到帧的情况）');
+  ok(/forceStart/.test(main) && /typeof app\.lockstep\.restart === 'function'/.test(main),
+    '重开优先用 forceStart（帧同步）/ restart（云端），跳过「已开局」幂等守卫');
+  ok(/forceStart\(round\) \{/.test(lockstepSrc) && /restart\(round\) \{/.test(
+    fs.readFileSync(path.join(ROOT, 'js/net/cloudSync.js'), 'utf8')),
+    '两条通道都提供了强制重开方法');
+  ok(/tryNo >= 2/.test(main) && /仍未收到队友的帧/.test(main),
+    '看门狗最多重试 2 次，之后明确提示退出重开');
+  ok(/clearFrameWatchdog\(\)/.test(main), '结算/离房会解除看门狗');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

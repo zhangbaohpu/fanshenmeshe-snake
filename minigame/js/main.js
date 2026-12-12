@@ -90,6 +90,49 @@ let coopStartingPromise = null;
 let lastRoomRound = null;
 let lastRoomState = null;
 let lastJoinRes = null;   // 最近一次 joinRoom 的云函数结果（重试帧通道连接时复用）
+let frameWatchdogTimer = null;  // 收帧看门狗（开局后迟迟收不到帧时自动重连重开）
+
+function clearFrameWatchdog() {
+  if (frameWatchdogTimer) { clearTimeout(frameWatchdogTimer); frameWatchdogTimer = null; }
+}
+
+/**
+ * 收帧看门狗：开局后 2.5s 还一帧没收到，就自动重连并强制重开本回合的帧会话。
+ *
+ * 触发场景（真机已复现）：进房顺序调整后，帧通道连接失败不再拦住玩家 ——
+ * 队友进了房间页、也点了准备，但 SDK 其实没真正进房；房主开局正常，
+ * 队友这边就永远停在第一帧，表现就是「房主正常、苹果那台画面一直不动」。
+ */
+function armFrameWatchdog(round, attempt) {
+  clearFrameWatchdog();
+  const tryNo = attempt || 0;
+  frameWatchdogTimer = setTimeout(async () => {
+    frameWatchdogTimer = null;
+    if (app.screen !== 'game' || !app.netMode || !app.lockstep || !round) return;
+    const st = app.lockstep.getState() || {};
+    if (st.receivedFrames > 0 || st.frameStart) return; // 已在收帧，正常
+    console.warn('[main] 收帧看门狗：还没收到帧 attempt=' + tryNo + ' round=' + round, st);
+    if (tryNo >= 2) {
+      toast('仍未收到队友的帧，请退出房间重新开始');
+      return;
+    }
+    toast(tryNo ? '仍在重连队友…' : '没收到队友的帧，正在重连…');
+    try {
+      if (app.roomCode) await ensureTransportJoined(app.roomCode, lastJoinRes, true);
+    } catch (e) {
+      console.warn('[main] 看门狗重连失败', e);
+    }
+    // 强制重开本回合的帧会话：两种通道都有对应方法，避免被「已经开局」的幂等守卫挡住
+    try {
+      if (typeof app.lockstep.forceStart === 'function') await app.lockstep.forceStart(round);
+      else if (typeof app.lockstep.restart === 'function') await app.lockstep.restart(round);
+      else { activeFrameRound = 0; startFramesForRound(round); }
+    } catch (e) {
+      console.warn('[main] 看门狗重开失败', e);
+    }
+    armFrameWatchdog(round, tryNo + 1);
+  }, tryNo ? 3000 : 2500);
+}
 let initializedRound = 0;   // 已本地初始化到哪一回合（防 watch/轮询重复重置）
 let activeFrameRound = 0;   // 已 startGame 的回合（START 广播幂等）
 // 对称开局兜底：房主只广播 START，正常情况下自己也会收到这条广播并在 onBroadcast 里
@@ -838,6 +881,7 @@ function settleRound(record, source) {
   // 主循环兜底只允许在棋盘页触发，避免误判把玩家从别的页面拽走。
   if (source === 'loop' && app.screen !== 'game') return;
   app.roundSettled = true;
+  clearFrameWatchdog();
   console.log('[main] 结算触发 source=' + (source || 'event') +
     ' mode=' + (record.modeId || '?') + ' score=' + (record.score || 0));
 
@@ -1678,9 +1722,13 @@ async function startCoop(asHost, startOnly) {
     app.plugin.onFrame(actionList, fm);
     app.state = app.plugin.getState();
   });
+
+  // 收帧看门狗：开局后迟迟收不到帧就自动重连 + 强制重开（队友端最常见）
+  armFrameWatchdog(lastRoomRound || 1, 0);
 }
 
 function leaveRoom() {
+  clearFrameWatchdog();
   if (roomWatcher) { try { roomWatcher.close(); } catch (e) {} roomWatcher = null; }
   stopRoomPolling();
   clearHostSelfStart();

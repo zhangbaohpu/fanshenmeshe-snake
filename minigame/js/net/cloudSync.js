@@ -595,6 +595,22 @@ function createCloudSync(opts) {
       });
     },
 
+    /**
+     * 强制重开本回合（收帧看门狗用）。
+     * startGame 对「同一回合且 gameStart 已置真」是幂等的，卡住时它不会再拉轮询，
+     * 所以这里先清掉帧状态与轮询，再重新开局 —— 否则队友端会永远停在「一帧不动」。
+     */
+    restart(round) {
+      if (!inited) return Promise.resolve(null);
+      clearStartWait();
+      stopPolling();
+      gameStart = false;
+      ended = false;
+      resetFrames();
+      console.log('[cloudSync] 强制重开 round=' + round + ' seat=' + mySeat);
+      return api.startGame(round);
+    },
+
     resolveSeat() {
       const list = (roomInfo && (roomInfo.memberList || roomInfo.members)) || [];
       if (!list.length) return mySeat;

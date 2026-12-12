@@ -1031,6 +1031,20 @@ function createLockstep() {
       };
     },
 
+    /**
+     * 收帧看门狗用：强制再调一次 server.startGame（跳过「服务端已开局」短路）。
+     * 服务端确实已在下帧时 SDK 会返回「already started」，本机按已受理处理、继续等帧。
+     */
+    forceStart(round) {
+      const r = Number(round) || 0;
+      serverStarted = false;
+      frameStart = false;
+      hasSetStart = false;
+      frames.length = 0;
+      console.log('[lockstep] 强制重开 round=' + r + ' seat=' + mySeat);
+      return api.startGame(r);
+    },
+
     reset() {
       stopStartWatchdog();
       clearNoFrameRecover();
