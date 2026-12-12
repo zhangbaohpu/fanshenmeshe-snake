@@ -22,8 +22,8 @@ const ROOM = 'rooms';
 const CODE_LEN = 5;
 const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 剔除易混字符
 const TTL_MS = 2 * 60 * 60 * 1000;
-// 云端定帧参数（与 sync 云函数保持一致）：100ms 一帧，输入延迟 1 帧是安全下限
-const TICK_MS = 100;
+// 云端定帧参数（与 sync 云函数保持一致）：50ms 一帧，输入延迟 1 帧是安全下限
+const TICK_MS = 50;
 const INPUT_DELAY = 1;
 
 function genCode() {

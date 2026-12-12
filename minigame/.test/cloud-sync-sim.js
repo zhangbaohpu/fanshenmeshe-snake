@@ -272,28 +272,39 @@ async function main() {
   const outsiderPush = await makeCall('openid_other')('sync', { action: 'push', code, actions: [{ p: 0, a: 1 }] });
   ok(outsiderPush.ok === false && outsiderPush.error === 'not_member', '非成员 push 被拒');
 
-  // 服务端当前帧 = floor((now - startAt)/100)，此刻 to=0
+  // 服务端当前帧 = floor((now - startAt)/50)，此刻 to=0
   const push1 = await hostCall('sync', { action: 'push', code, round: 1, actions: [{ p: 0, a: 4 }] });
   ok(push1.ok && push1.f === 0 + 1, 'push 的帧号 = 服务端当前帧 + inputDelay(=1)，客户端不参与决定');
-  fakeNow += 500; // 云端走过 5 帧 -> to=5
+  fakeNow += 500; // 50ms 一帧 => 云端走过 10 帧，to=10
   const push2 = await guestCall('sync', { action: 'push', code, round: 1, actions: [{ p: 1, a: 3 }] });
-  ok(push2.ok && push2.f === 5 + 1, '晚到的 push 被钳到「当前帧 + inputDelay」，不会回填到已过去的帧');
+  ok(push2.ok && push2.f === 10 + 1, '晚到的 push 被钳到「当前帧 + inputDelay」，不会回填到已过去的帧');
   const pollA = await hostCall('sync', { action: 'poll', code, round: 1, from: 0, actions: [{ p: 0, a: 2 }] });
-  ok(pollA.ok && pollA.started && pollA.to === 5, 'poll 返回云端当前帧');
-  ok(pollA.assigned === 6, 'poll 里的动作被分配到 to+1（下一次 pull 才能看到）');
+  ok(pollA.ok && pollA.started && pollA.to === 10, 'poll 返回云端当前帧');
+  ok(pollA.assigned === 11, 'poll 里的动作被分配到 to+1（下一次 pull 才能看到）');
   ok(pollA.frames.length === 1 && pollA.frames[0].f === 1, '本次 poll 只返回 f<=to 的动作，绝不提前下发未来帧');
   const pullEmpty = await hostCall('sync', { action: 'pull', code, round: 1, from: 4 });
-  ok(pullEmpty.to === 5 && pullEmpty.frames.length === 0,
-    '窗口内没有动作时返回空（f=6 还属于未来帧，到点才下发）');
-  fakeNow += 200; // to=7
-  const pullLater = await hostCall('sync', { action: 'pull', code, round: 1, from: 6 });
-  ok(pullLater.to === 7 && pullLater.frames.length === 2 &&
-     pullLater.frames[0].f === 6 && pullLater.frames[1].f === 6,
-    '到点后下发 f=6 的两条动作（同帧动作按入库顺序，两端一致）');
+  ok(pullEmpty.to === 10 && pullEmpty.frames.length === 0,
+    '窗口内没有动作时返回空（f=11 还属于未来帧，到点才下发）');
+  fakeNow += 200; // to=14
+  const pullLater = await hostCall('sync', { action: 'pull', code, round: 1, from: 11 });
+  ok(pullLater.to === 14 && pullLater.frames.length === 2 &&
+     pullLater.frames[0].f === 11 && pullLater.frames[1].f === 11,
+    '到点后下发 f=11 的两条动作（同帧动作按入库顺序，两端一致）');
+  // 连点：一次请求带 3 个方向，必须逐帧顺延（旧实现全塞进同一帧 => 只生效最后一个，
+  // 真机手感就是「点好几下才转方向」）
+  const multi = await hostCall('sync', {
+    action: 'push', code, round: 1, actions: [{ p: 0, a: 1 }, { p: 0, a: 3 }, { p: 0, a: 2 }]
+  });
+  ok(multi.ok && multi.f === 14 + 1 + 2, '一批 3 个动作按帧号逐条顺延（f, f+1, f+2）');
+  fakeNow += 200;
+  const multiPull = await hostCall('sync', { action: 'pull', code, round: 1, from: 15 });
+  const multiFrames = multiPull.frames.filter((f) => f.f >= 15 && f.f <= 17);
+  ok(multiFrames.length === 3 && multiFrames[0].f === 15 && multiFrames[1].f === 16 && multiFrames[2].f === 17,
+    '三个方向分别落在 3 个不同帧上（连续转两次仍能生效）');
   const delay3 = await hostCall('sync', { action: 'push', code, round: 1, delay: 9, actions: [{ p: 0, a: 1 }] });
-  ok(delay3.f === 7 + 3, '客户端指定 delay 被钳到上限 3（服务端只接受 1~3）');
+  ok(delay3.f === 18 + 3, '客户端指定 delay 被钳到上限 3（服务端只接受 1~3）');
   const delay0 = await hostCall('sync', { action: 'push', code, round: 1, delay: 0, actions: [{ p: 0, a: 1 }] });
-  ok(delay0.f === 7 + 1, 'delay=0 被抬到安全下限 1（否则会和同刻 pull 抢跑，两端帧号不一致）');
+  ok(delay0.f === 18 + 1, 'delay=0 被抬到安全下限 1（否则会和同刻 pull 抢跑，两端帧号不一致）');
   const badRound = await hostCall('sync', { action: 'push', code, round: 9, actions: [{ p: 0, a: 1 }] });
   ok(badRound.ok === false && badRound.error === 'round_mismatch', '回合号不匹配的 push 被拒');
 
@@ -380,7 +391,7 @@ async function main() {
   ok(sA.teamScore === sB.teamScore && sA.stepCount === sB.stepCount, '团队分与逻辑步数一致');
   ok(sA.players[0].snake.length > 0 && sA.players[1].snake.length > 0, '两条蛇都在场上（未因分叉误判死亡）');
   ok(stA.transport === 'cloud' && stB.transport === 'cloud', '诊断条可识别云端通道');
-  ok(stA.frameMs === 100, 'frameMs 由云端权威值决定（逻辑步进节奏两端一致）');
+  ok(stA.frameMs === 50, 'frameMs 由云端权威值决定（50ms/帧，逻辑步进节奏两端一致）');
   ok(stA.firstFrameMs >= 0 && stA.beginOkCount === 1, '房主 begin 成功且记录了首帧延迟');
 
   console.log('[6] 结束 / 重置 / 再来一局');
@@ -497,10 +508,10 @@ async function main() {
   legacy.startGame(1);
   legacy.uploadInput(0, 2);
   await t4.advance(400);
-  ok(pollTried >= 1 && pushCalls >= 1, 'poll 被拒 => 自动改走独立 push 上行');
-  ok(legacy.getState().serverSupportsPoll === false, '协议协商结果记为「旧协议」并暴露给诊断');
+  ok(pushCalls >= 1, '方向输入立即走独立 push 上行（不等轮询）');
+  ok(pollTried === 0, '客户端不再用 poll 承载上行，旧服务端的 poll 也不会被调用');
   ok(legacy.getState().frameStart === true && legacy.getState().pulledFrame >= 0,
-    '旧协议下 pull 仍能收帧（新版客户端 + 旧版云函数不会彻底不能玩）');
+    '旧版云函数（无 probe）下 pull 仍能收帧，不会彻底不能玩');
   legacy.destroy();
   console.warn = realWarn;
 

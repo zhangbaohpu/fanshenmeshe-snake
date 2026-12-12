@@ -110,20 +110,18 @@ function createCloudSync(opts) {
   let serverStarted = false;
   let activeRound = 0;
   let startAt = 0;          // 云端本回合定帧基准（ms）
-  let tickMs = options.tickMs || 100;
+  let tickMs = options.tickMs || 50;
   let inputDelay = 1;
   let currFrameIndex = -1;  // 已消费到哪一帧（-1 = 还没消费）
   let pulledFrame = -1;     // 最近一次 pull 拿到的云端当前帧
   let receivedFrames = 0;
   let frameMap = Object.create(null); // 帧号 -> 动作数组
   let logicHandler = null;
-  let pendingActions = [];  // 待随下一次 poll 上行的方向/控制帧
+  let pendingActions = [];  // 待立即上行的方向/控制帧（flushPush 消费）
   let ended = false;
 
-  // 服务端能力协商（灰度安全）：两端小游戏版本可能不同，旧版 sync 云函数不认识
-  // probe/poll。探测到 unknown_action 就退回「pull + 独立 push」的老协议，
-  // 保证新版客户端 + 旧版云函数也能玩（只是损失实时性优化），不会彻底不能动。
-  let serverSupportsPoll = true;
+  // 服务端能力协商（灰度安全）：旧版 sync 云函数没有 probe，探测到 unknown_action
+  // 就退回「房间轮询发现开局」，保证新版客户端 + 旧版云函数也能玩。
   let serverSupportsProbe = true;
 
   // 轮询 / 探测 / 重试定时器（全部只用一个 setTimeout，方便测试注入）
@@ -134,6 +132,8 @@ function createCloudSync(opts) {
   let pollStopped = true;
   let probeStopped = true;
   let pulling = false;
+  let pushing = false;
+  let pushInFlightCount = 0;
 
   let clockOffset = null;   // serverNow - clientNow（诊断/对齐用）
   let bestRtt = Infinity;
@@ -271,37 +271,54 @@ function createCloudSync(opts) {
 
   // ---------------- 上行 / 下行 ----------------
 
-  /** 兼容路径：旧版云函数没有 poll，动作只能走独立 push（旧协议，多一次往返） */
-  function pushActions(actions) {
-    if (!actions || !actions.length || !code) return;
-    Promise.resolve(call('sync', { action: 'push', code, round: activeRound, actions }))
+  /**
+   * 立即上行（不等下一次轮询）。
+   *
+   * 旧实现把方向挂在下一次 poll 请求上：一次 tap 要先等当前在途的 pull 落地，
+   * 再随下一次请求发出去，等于多等一个 RTT —— 真机手感就是「点了半天才转」。
+   * 现在点一下立刻单独 push；服务端会把同一批动作按帧号逐条顺延分配，
+   * 所以快速连点也不会被同一帧吃掉。
+   * 同一时刻只允许一个 push 在途，期间产生的动作合并进下一次（避免连点打爆云函数）。
+   */
+  function flushPush() {
+    if (pushing || !inited || !code || !gameStart || ended) return;
+    if (!pendingActions.length) return;
+    const actions = pendingActions;
+    pendingActions = [];
+    pushing = true;
+    pushInFlightCount = actions.length;
+    Promise.resolve(call('sync', { action: 'push', code, round: activeRound, delay: inputDelay, actions }))
       .then((res) => {
         if (res && res.ok) { uploadOkCount += actions.length; return; }
-        uploadFailCount++;
+        uploadFailCount += actions.length;
         uploadErrText = String((res && res.error) || 'push_failed').slice(0, 60);
+        // 被拒的动作丢掉（方向类动作过期即无意义，重发只会打到更晚的帧）
       })
       .catch((e) => {
-        uploadFailCount++;
+        uploadFailCount += actions.length;
         uploadErrText = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
         console.warn('[cloudSync] push 失败', e);
+      })
+      .then(() => {
+        pushing = false;
+        pushInFlightCount = 0;
+        if (!gameStart || ended) return;
+        if (pendingActions.length) flushPush();  // 在途期间新产生的手势，立刻再发
       });
   }
 
   function queueAction(action) {
-    if (pendingActions.length >= MAX_PENDING) return false;
-    // 旧版云函数：直接走 push，别等永远不会被发出的队列
-    if (!serverSupportsPoll) { pushActions([action]); return true; }
+    if (pendingActions.length >= MAX_PENDING) {
+      // 队列满：只保留最新一条（方向类动作过期无意义）
+      pendingActions.shift();
+    }
     pendingActions.push(action);
+    flushPush();
     return true;
   }
 
-  function requeueActions(list) {
-    if (!list || !list.length) return;
-    pendingActions = list.concat(pendingActions).slice(0, MAX_PENDING);
-  }
-
-  /** 本回合剩余待上行动作数（诊断用） */
-  function pendingCount() { return pendingActions.length; }
+  /** 已排队/在途的待上行动作数（诊断用） */
+  function pendingCount() { return pendingActions.length + pushInFlightCount; }
 
   function resetFrames() {
     frameStart = false;
@@ -402,49 +419,25 @@ function createCloudSync(opts) {
     if (pulling || pollStopped || !gameStart || !code || ended) return;
     pulling = true;
     const t0 = Date.now();
-    // 旧版云函数：待上行动作改走独立 push，pull 只收帧
-    if (!serverSupportsPoll && pendingActions.length) {
-      const stale = pendingActions;
-      pendingActions = [];
-      pushActions(stale);
-    }
-    // 把待上行动作挂到这次请求上：一次往返同时收帧 + 上行（省掉独立 push 的往返）
-    const actions = serverSupportsPoll ? pendingActions : [];
-    if (serverSupportsPoll) pendingActions = [];
+    // 只收帧：上行已经由 flushPush 立即发走（不等轮询），所以这里永远是 pull
     const req = {
-      action: actions.length ? 'poll' : 'pull',
-      code, round: activeRound, from: currFrameIndex + 1, delay: inputDelay
+      action: 'pull', code, round: activeRound, from: currFrameIndex + 1
     };
-    if (actions.length) req.actions = actions;
     Promise.resolve(call('sync', req)).then((res) => {
       const rtt = Date.now() - t0;
       pullCount++;
       if (!res || !res.ok) {
-        const err = String((res && res.error) || 'pull_failed');
-        // 服务端还不认识 poll：退回旧协议（push 上行 + pull 下行），不要卡在失败重试里
-        if (err === 'unknown_action' && actions.length) {
-          serverSupportsPoll = false;
-          lastPollErr = 'server_old_protocol';
-          pushActions(actions);
-          return;
-        }
         pollFailCount++;
-        lastPollErr = err;
-        uploadFailCount += actions.length ? 1 : 0;
-        requeueActions(actions);
+        lastPollErr = String((res && res.error) || 'pull_failed');
         return;
       }
       pollFailCount = 0;
       lastPollErr = '';
-      if (actions.length) uploadOkCount += actions.length;
       if (res.ended) { onGameEnded(); return; }
       applySync(res, rtt);
     }).catch((e) => {
       pollFailCount++;
       lastPollErr = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
-      uploadErrText = lastPollErr;
-      if (actions.length) uploadFailCount++;
-      requeueActions(actions);
       console.warn('[cloudSync] pull 失败', e);
     }).then(() => {
       pulling = false;
@@ -649,6 +642,7 @@ function createCloudSync(opts) {
       gameStart = true;
       ended = false;
       resetFrames();
+      pendingActions = [];
       clockOffset = null;
       bestRtt = Infinity;
       startCallCount++;
@@ -724,11 +718,11 @@ function createCloudSync(opts) {
         // cloudSync 专属诊断
         pulledFrame, pollFailCount, lastPollErr, latencyMs, frameMs: tickMs, inputDelay,
         clockOffset, startAt, pullCount, framesPerSec, pullGapMs,
-        probeCount, lastProbeErr, pendingCount: pendingCount(),
+        probeCount, lastProbeErr, pendingCount: pendingCount(), pushing: pushing ? 1 : 0,
         beginCallCount, beginOkCount, beginFailCount, lastBeginErr,
         firstFrameMs, roundChangedCount, isHost,
-        // 协议协商结果：poll/probe 是否被服务端支持（旧版云函数会退回 push+pull）
-        serverSupportsPoll, serverSupportsProbe
+        // 协议协商结果：probe 是否被服务端支持（旧版云函数退回房间轮询发现开局）
+        serverSupportsProbe
       };
     },
 
@@ -764,6 +758,8 @@ function createCloudSync(opts) {
       clearBeginRetry();
       clearStartWait();
       pendingActions = [];
+      pushing = false;
+      pushInFlightCount = 0;
       code = '';
       isHost = false;
       selfClientId = 0;

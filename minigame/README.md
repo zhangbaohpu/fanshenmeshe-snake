@@ -41,6 +41,9 @@
 - **云端通道的健壮性**：回合号以服务端为准（不一致时清空帧状态 + `roundChanged` 让 main 用服务端回合号重建对局，旧实现静默不推进=本机永久不动）；结算页重新武装 probe（否则「再来一局」队友卡在结算页）；对新版客户端 + 旧版 `sync` 云函数做协议协商（`unknown_action` 自动退回 `push`+`pull`，灰度期间不会彻底不能玩）
 - **云端定帧基准由 `room.start` 写入（不依赖 `sync.begin` 写库）**：真机实测线上旧版 `sync` 的 `begin` 写库直接抛 `-504002`，房主诊断条 `begin:0/4` + `cloud.callFunction:fail`，队友 `UPLOAD FAIL: not_started`，两端 `frame:0 recv:0` —— 对局根本开不起来。现在 `room.start` 分配回合号时**同一次 update 里**写入本回合 `sync`（`startAt`/`tickMs`/`inputDelay`/空日志），房主的 `begin` 退化成幂等确认（`reused`），即使 `sync` 是旧构建/写库失败也能正常开局收帧；定帧基准全程只在服务端写一次，两端 `startAt` 必然相同
 - **官方通道优先、降级出口收口**：每次进房都由 `chooseTransport(plat)` 复位通道 —— 只有「平台是鸿蒙 / 本机帧通道被判定坏掉（`frameChannelBroken`，或登录帧同步连续 3 次失败）/ 帧同步根本没初始化」才走云端，两台安卓或 iOS 永远走官方帧同步（不会因为上一局和鸿蒙玩过就继续用云端）。降级时建房/加房会带 `forceCloud`，`room` 云函数把房间钉成 `transport=cloud` + `transportForced`（`get`/`start` 不再按平台重算），避免出现「一端云端、一端帧同步」直接连不上；该标记只在本会话内保持，重进小游戏会重新尝试官方通道
+- **手感（操作延迟）优化**：网络帧粒度 100ms→**50ms**；方向键改成**点一下就立刻 push**（不再等当前在途的 pull 落地、再随下一次请求上行，省掉约半个 RTT）；同一批连点由服务端**逐帧顺延**分配（旧实现全塞进同一帧，后写的覆盖前面的 —— 真机手感就是「点好几下才转方向」）。`tools/latency-probe.js` 实测（RTT 120ms）：输入生效 334ms→**172ms**，收帧 ~20fps
+- **单人 / 组队战绩分开记**：`players.best/totalGames/totalScore/totalWords` **只统计单人**（个人榜、个人最高分）；组队另记 `coopBest/coopGames/coopScore/coopWords`，只作个人在组队里的明细，计入组队榜而不污染个人最高分。本地存档、数据中心、结算页同口径（组队结算显示 `COOP BEST`）
+- **结算落库可观测 + 组队榜修正**：结算页直接显示「云存档 / 组队榜」上报状态与失败原因（不再靠猜「词云空、榜单空」）；`submitRound` 的 `word_stats` 改为**并行写入**（旧实现一条词一次串行 await，词多时会被云函数超时砍在半路 → 词云空）；组队记录在结算时用房间状态**补齐 groupKey/成员**（队友由 probe 抢先起局时可能缺），成员资料按 openid 传，`teamRank` 缺档案时回查 `players` 补昵称头像；上报后 `await` 再刷新榜单
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
@@ -129,7 +132,7 @@ minigame/
 ├── openDataContext/index.js      微信官方好友榜（独立域）
 ├── cloudfunctions/               13 个云函数（含定帧中转 sync）
 ├── assets/audio/                 BGM 与音效
-└── .test/                        28 套回归测试
+└── .test/                        29 套回归测试
 ```
 
 ---
@@ -141,7 +144,7 @@ cd minigame
 for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || break; done
 ```
 
-28 套测试（`_` 开头的是手动探针，不进回归），重点：
+29 套测试（`_` 开头的是手动探针，不进回归），重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
 - `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译（72 项）
@@ -149,9 +152,10 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
 - `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建、SDK 队列超时放行、对端先开帧可上传输入、广播计数、服务端已在下帧时跳过重复 startGame、监听逐个独立绑定（单个 API 缺失不连累其他）、startGame reject 留痕、already started 不回滚（服务端已开局不算失败）、缺 onSyncFrame 时抑制补发、登录/进房/开局/心跳四时机重绑失败监听（鸿蒙 onSyncFrame:throw 救回）、uploadFrame 抛错/reject 留痕、零帧时官方 reconnect 兜底、连续 3 次 SDK 内部 undefined 上传失败判定帧通道不可用（103 项）
-- `team-rank-sim.js` — 组队榜按组累计、同局幂等
+- `team-rank-sim.js` — 组队榜按组累计、同局幂等、客户端缺 memberProfiles 时回查 players 补昵称（18 项）
 - `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖 / 授权按钮常驻不重建（一次点击）/ 建房 needUserInfo:false（29 项）
-- `cloud-sync-sim.js` — 云端定帧通道：room.start 直接写定帧基准 / probe 预热与开局通告 / poll 合并上行 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 全失败也能开局）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 强制云端（transportForced）保证两端同通道 / 旧版云函数协议协商 / 两端确定性一致（84 项）
+- `score-split-sim.js` — 单人/组队战绩口径分离：单人局不动 coop 字段、组队局不动个人最高分、词云照常累计、getMyProfile 两组都返回、结算页状态与组队本局词云合并（21 项）
+- `cloud-sync-sim.js` — 云端定帧通道：room.start 直接写定帧基准 / probe 预热与开局通告 / 立即 push 上行 / 连点逐帧顺延 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 全失败也能开局）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 强制云端（transportForced）保证两端同通道 / 旧版云函数协议协商 / 两端确定性一致（86 项）
 
 ---
 

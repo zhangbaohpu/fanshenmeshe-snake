@@ -62,6 +62,7 @@ const app = {
   dataSource: 'local',
   cloudLastSyncOk: null,
   cloudLastSyncError: '',
+  teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
   openDataReady: false,
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
   lockstepReady: false,    // 当前传输是否就绪
@@ -660,10 +661,18 @@ function bindEvents() {
   // 后台执行，不阻塞渲染；结算页只依赖同步可得的 lastRecord / profile.best。
   bus.on('onGameOver', (p) => {
     app.lastRecord = p.record;
-    // 最高分内存值立即更新，结算页 BEST 不必等后台刷新
+    // 最高分内存值立即更新，结算页 BEST 不必等后台刷新。
+    // 单人/组队分开：组队分数只进「组队明细」，不污染个人最高分。
     if (app.profile) {
-      app.profile.best = Math.max(app.profile.best || 0, p.record.score || 0);
+      if (p.record.modeId === 'coop_online') {
+        app.profile.coopBest = Math.max(app.profile.coopBest || 0, p.record.score || 0);
+      } else {
+        app.profile.best = Math.max(app.profile.best || 0, p.record.score || 0);
+      }
     }
+    app.cloudLastSyncOk = null;      // 结算页显示「同步中」，完成后变成功/失败
+    app.cloudLastSyncError = '';
+    app.teamRankReport = null;
     app.state = app.plugin.getState();
     switchScreen('result');
     // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
@@ -680,6 +689,20 @@ function bindEvents() {
  */
 function persistGameOver(record) {
   (async () => {
+    // 0) 组队记录的榜单元信息可能缺失：队友端由 probe 抢先起局时，上一份房间状态
+    //   还没拉到，cfg.groupKey/groupMembers 会是空 => 组队榜永远上报不上去。
+    //    这里用结算时一定已经拿到的 lastRoomState 补齐（缺什么补什么）。
+    if (record.modeId === 'coop_online') {
+      const snap = lastRoomState || {};
+      if (!record.groupKey && snap.groupKey) record.groupKey = snap.groupKey;
+      if ((!record.groupMembers || !record.groupMembers.length) && snap.members) {
+        record.groupMembers = snap.members.slice();
+      }
+      if (!record.matchId && app.roomCode) {
+        record.matchId = app.roomCode + '#' + (lastRoomRound || 1);
+      }
+    }
+
     // 1) 本地存档：离线/云失败都不丢
     try {
       await app.adapter.saveRound(record);
@@ -693,36 +716,69 @@ function persistGameOver(record) {
         const res = await app.cloud.saveRound(record,
           prof ? { nickName: prof.nickName, avatarUrl: prof.avatarUrl } : {});
         app.cloudLastSyncOk = !!(res && res.ok);
-        app.cloudLastSyncError = '';
-        console.log('[main] 云上报成功', res);
+        app.cloudLastSyncError = res && res.ok ? '' : String((res && res.error) || 'save_failed');
+        console.log('[main] 云上报', app.cloudLastSyncOk ? '成功' : '失败', res);
       } catch (e) {
         app.cloudLastSyncOk = false;
         app.cloudLastSyncError = (e && (e.errMsg || e.message)) || String(e);
         console.warn('[main] 云上报失败，本局已存本地', e);
         toast('云端同步失败，已存本地');
       }
+    } else {
+      app.cloudLastSyncOk = false;
+      app.cloudLastSyncError = 'cloud_off';
     }
     // 3) 写入微信开放数据域（好友榜），让同玩好友榜也有最新成绩
     uploadFriendScore(record.score);
 
-    // 4) 组队局上报组队榜：按成员组累计，同一局两人重复上报也只计一次
-    if (record.modeId === 'coop_online' && record.groupKey && record.matchId &&
-        app.cloud && app.cloudReady) {
-      app.cloud.reportTeamRank({
-        groupKey: record.groupKey,
-        groupMembers: record.groupMembers,
-        teamScore: record.teamScore,
-        matchId: record.matchId,
-        memberProfiles: app.roomProfiles || {},
-        profile: UserProfile.getProfile()
-      }).then((res) => {
-        console.log('[main] 组队榜上报', res && res.ok ? '成功' : '失败', res && res.error);
-      }).catch((e) => console.warn('[main] 组队榜上报失败', e));
+    // 4) 组队局上报组队榜：按成员组累计，同一局两人重复上报也只计一次。
+    //    必须 await 后再刷新，否则榜单页读到的是上报之前的空列表（「组队榜空的」根因之一）。
+    if (record.modeId === 'coop_online' && app.cloud && app.cloudReady) {
+      if (!record.groupKey || !record.matchId) {
+        app.teamRankReport = { ok: false, error: 'missing_group' };
+        console.warn('[main] 组队榜未上报：缺少 groupKey/matchId', record.groupKey, record.matchId);
+      } else {
+        try {
+          const tr = await app.cloud.reportTeamRank({
+            groupKey: record.groupKey,
+            groupMembers: record.groupMembers,
+            teamScore: record.teamScore,
+            matchId: record.matchId,
+            // key 必须是 openid（云函数按成员 openid 取昵称头像），不能是 host/guest
+            memberProfiles: buildMemberProfilesByOpenid(),
+            profile: UserProfile.getProfile()
+          });
+          app.teamRankReport = {
+            ok: !!(tr && tr.ok), counted: !!(tr && tr.counted),
+            error: (tr && tr.error) || ''
+          };
+          console.log('[main] 组队榜上报', app.teamRankReport);
+        } catch (e) {
+          app.teamRankReport = { ok: false, error: (e && (e.errMsg || e.message)) || String(e) };
+          console.warn('[main] 组队榜上报失败', e);
+        }
+      }
     }
 
-    // 5) 后台刷新数据：Canvas 每帧重绘，完成后统计/词云自动更新
+    // 5) 后台刷新数据：Canvas 每帧重绘，完成后统计/词云/组队榜自动更新
     await refreshData();
   })().catch((e) => console.warn('[main] 结算持久化异常', e));
+}
+
+/**
+ * 组队榜上报用的成员资料：按 openid 作 key（云函数按 openid 查成员），
+ * 角色 → openid 的映射来自房间状态（hostOpenid + members）。
+ */
+function buildMemberProfilesByOpenid() {
+  const out = {};
+  const snap = lastRoomState || {};
+  const profs = app.roomProfiles || {};
+  const host = snap.hostOpenid || '';
+  const members = snap.members || [];
+  const guest = members.find((m) => m && m !== host) || '';
+  if (host && profs.host) out[host] = profs.host;
+  if (guest && profs.guest) out[guest] = profs.guest;
+  return out;
 }
 
 /** 把最高分写入微信开放数据域，供同玩好友榜展示（失败不影响游戏） */
@@ -822,6 +878,10 @@ function handleTap(tx, ty) {
       leaveRoom(); switchScreen('lobby'); break;
     case 'roomRefresh':
       pollRoom(app.roomCode); toast('已刷新连接状态'); break;
+    case 'teamRankRefresh':
+      // 榜单页手动刷新（上报是异步的，刚打完一局时列表可能还没拉到）
+      refreshData().then(() => toast('榜单已刷新')).catch(() => toast('刷新失败，请检查网络'));
+      break;
     case 'roomReady':
       toggleReady(); break;
     case 'roomStart':

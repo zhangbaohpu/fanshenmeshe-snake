@@ -21,6 +21,8 @@ exports.main = async (event, context) => {
   if (!OPENID) return { ok: false, error: 'no openid' };
 
   const r = event.record || {};
+  const modeId = r.modeId || 'solo';
+  const isCoop = modeId === 'coop_online';
   const score = Math.max(0, Number(r.score) || 0);
   const duration = Math.max(0, Number(r.duration) || 0);
   const words = Array.isArray(r.words) ? r.words.slice(0, 500) : [];
@@ -48,7 +50,7 @@ exports.main = async (event, context) => {
     data: {
       _openid: OPENID,
       schemaVersion: Number(r.schemaVersion) || 1,
-      modeId: r.modeId || 'solo',
+      modeId,
       score,
       maxCombo: Number(r.maxCombo) || 0,
       words,
@@ -71,6 +73,11 @@ exports.main = async (event, context) => {
   });
 
   // 2) 更新 players 累计统计（含用户授权的头像昵称，用于排行榜展示）
+  //
+  // 【口径分离】单人战绩和组队战绩必须分开记：
+  //   best/totalGames/totalScore/totalWords  -> 只统计单人（个人榜、个人最高分）
+  //   coopBest/coopGames/coopScore/coopWords -> 只统计组队（个人在组队里的明细）
+  // 混在一起会让「和队友一起刷的团队分」污染个人最高分，个人榜也失去意义。
   // 顺带修复历史 best 被写成数组的问题：取出数值
   const profile = event.profile || {};
   let nickName = typeof profile.nickName === 'string'
@@ -85,13 +92,19 @@ exports.main = async (event, context) => {
     const oldBest = Array.isArray(old.best)
       ? (old.best.length ? Number(old.best[old.best.length - 1]) || 0 : 0)
       : (Number(old.best) || 0);
-    const patch = {
-      best: Math.max(oldBest, score),
-      totalGames: _.inc(1),
-      totalScore: _.inc(score),
-      totalWords: _.inc(words.length),
-      lastPlayAt: now
-    };
+    const oldCoopBest = Number(old.coopBest) || 0;
+    const patch = { lastPlayAt: now };
+    if (isCoop) {
+      patch.coopBest = Math.max(oldCoopBest, score);
+      patch.coopGames = _.inc(1);
+      patch.coopScore = _.inc(score);
+      patch.coopWords = _.inc(words.length);
+    } else {
+      patch.best = Math.max(oldBest, score);
+      patch.totalGames = _.inc(1);
+      patch.totalScore = _.inc(score);
+      patch.totalWords = _.inc(words.length);
+    }
     if (nickName) patch.nickName = nickName;
     if (avatarUrl) patch.avatarUrl = avatarUrl;
     await db.collection(COLLECTION.players).doc(old._id).update({ data: patch });
@@ -99,10 +112,16 @@ exports.main = async (event, context) => {
     await db.collection(COLLECTION.players).add({
       data: {
         _openid: OPENID,
-        best: score,
-        totalGames: 1,
-        totalScore: score,
-        totalWords: words.length,
+        // 单人
+        best: isCoop ? 0 : score,
+        totalGames: isCoop ? 0 : 1,
+        totalScore: isCoop ? 0 : score,
+        totalWords: isCoop ? 0 : words.length,
+        // 组队
+        coopBest: isCoop ? score : 0,
+        coopGames: isCoop ? 1 : 0,
+        coopScore: isCoop ? score : 0,
+        coopWords: isCoop ? words.length : 0,
         firstPlayAt: now,
         lastPlayAt: now,
         nickName: nickName || '',
@@ -112,20 +131,27 @@ exports.main = async (event, context) => {
   }
 
   // 3) upsert word_stats（匿名聚合，无 openid）
+  // 注意：必须并行写入。旧实现一条词一个 await，一局吃到 20+ 种词时串行几十次
+  // 往返，云函数 3s 超时会被砍在半路 —— 表现就是「打完一局词云是空的」。
   const counts = Object.create(null);
   words.forEach((w) => { counts[w] = (counts[w] || 0) + 1; });
-  for (const word of Object.keys(counts)) {
-    const found = await db.collection(COLLECTION.wordStats).where({ word }).get();
-    if (found.data && found.data.length) {
-      await db.collection(COLLECTION.wordStats).doc(found.data[0]._id).update({
-        data: { count: _.inc(counts[word]), updatedAt: now }
-      });
-    } else {
-      await db.collection(COLLECTION.wordStats).add({
-        data: { word, count: counts[word], createdAt: now, updatedAt: now }
-      });
+  const wordList = Object.keys(counts).slice(0, 60);
+  await Promise.all(wordList.map(async (word) => {
+    try {
+      const found = await db.collection(COLLECTION.wordStats).where({ word }).get();
+      if (found.data && found.data.length) {
+        await db.collection(COLLECTION.wordStats).doc(found.data[0]._id).update({
+          data: { count: _.inc(counts[word]), updatedAt: now }
+        });
+      } else {
+        await db.collection(COLLECTION.wordStats).add({
+          data: { word, count: counts[word], createdAt: now, updatedAt: now }
+        });
+      }
+    } catch (e) {
+      console.warn('[submitRound] word_stats 写入失败', word, e);
     }
-  }
+  }));
 
-  return { ok: true, suspicious, wordKinds: Object.keys(counts).length };
+  return { ok: true, suspicious, mode: modeId, wordKinds: wordList.length };
 };

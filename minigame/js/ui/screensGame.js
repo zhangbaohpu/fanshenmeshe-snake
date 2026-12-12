@@ -303,7 +303,7 @@ function renderResult(app) {
     });
 
     const small = [
-      ['BEST', String(app.profile.best || 0), C.amber],
+      ['COOP BEST', String(app.profile.coopBest || 0), C.amber],
       ['COMBO', 'x' + r.maxCombo, C.magenta],
       ['WORDS', String((r.words || []).length), C.lime]
     ];
@@ -320,8 +320,10 @@ function renderResult(app) {
     if (app.myRole === 'host') D.button('resultRetry', '再来一局', 20, 456, 350, 42, { size: 12 });
     else D.mono('等待房主发起下一局 · 可点左上角退出房间', D.LOGICAL_W / 2, 476,
       { size: 10, color: C.muted, align: 'center' });
-    D.mono('✓ 个人数据独立存档 · 团队成绩计入组队榜', D.LOGICAL_W / 2, 528,
+    // 个人战绩与组队战绩分开记：个人最高分只算单人，组队只作明细
+    D.mono('✓ 个人最高分只算单人 · 组队成绩单独统计并计入组队榜', D.LOGICAL_W / 2, 512,
       { size: 9, color: C.amber, align: 'center' });
+    drawSyncStatus(app, 530);
     return;
   }
 
@@ -348,15 +350,71 @@ function renderResult(app) {
 
   D.button('resultCloud', '查看本局词云  ✦', 20, 350, 350, 46, { primary: true, size: 13 });
   D.button('resultRetry', '再来一局', 20, 408, 350, 42, { size: 12 });
-  D.mono('✓ 本局数据已写入存档', D.LOGICAL_W / 2, 482, { size: 10, color: C.amber, align: 'center' });
+  drawSyncStatus(app, 470);
+}
+
+/**
+ * 结算页底部：云存档 / 组队榜 上报状态。
+ * 这两步都是后台异步的，失败时把原因直接显示出来 —— 否则「词云空 / 榜单空」
+ * 只能靠猜（本轮就是靠这个把问题定位到云函数写入的）。
+ */
+function drawSyncStatus(app, y) {
+  let line1 = '☁ 存档 同步中…';
+  let color1 = C.muted;
+  if (app.cloudLastSyncOk === true) {
+    line1 = '☁ 存档 已同步 · 词云已计入';
+    color1 = C.green;
+  } else if (app.cloudLastSyncOk === false) {
+    const err = String(app.cloudLastSyncError || '').slice(0, 40);
+    line1 = '☁ 存档 失败：' + (err === 'cloud_off' ? '云开发不可用' : err);
+    color1 = C.magenta;
+  }
+  D.mono(line1, D.LOGICAL_W / 2, y, { size: 8, color: color1, align: 'center' });
+
+  const tr = app.teamRankReport;
+  const isCoop = !!(app.lastRecord && app.lastRecord.modeId === 'coop_online');
+  if (!isCoop) return;
+  let line2 = '🏆 组队榜 上报中…';
+  let color2 = C.muted;
+  if (tr) {
+    if (tr.ok && tr.counted) { line2 = '🏆 组队榜 已计入'; color2 = C.green; }
+    else if (tr.ok) { line2 = '🏆 组队榜 本局已计入过（幂等）'; color2 = C.muted; }
+    else {
+      line2 = '🏆 组队榜 失败：' + (String(tr.error || 'unknown') === 'missing_group'
+        ? '缺少组信息' : String(tr.error || 'unknown').slice(0, 30));
+      color2 = C.magenta;
+    }
+  }
+  D.mono(line2, D.LOGICAL_W / 2, y + 14, { size: 8, color: color2, align: 'center' });
 }
 
 function renderRoundCloud(app) {
   D.backButton('roundCloudBack', '返回主菜单');
   sectionTitle('ROUND DATA // 本局词云', '本局词云');
   const r = app.lastRecord || { words: [], score: 0 };
-  const items = WordCloud.fromWords(r.words);
-  D.mono('CAPTURED ' + (r.words || []).length + ' // ' + items.length + ' 种文字 // SCORE ' + r.score, 20, 138, { size: 10, color: CFG.COLOR.muted });
+  // 组队局：本局词云按「团队」统计（我 + 队友），否则只看自己吃到的词，
+  // 队友吃的词全丢 —— 玩家会觉得「打完一局词云是空的」。
+  const isCoop = r.modeId === 'coop_online';
+  let words = r.words || [];
+  let mineWords = words.length;
+  let peerWords = 0;
+  if (isCoop && Array.isArray(r.perPlayer) && r.perPlayer.length) {
+    mineWords = 0;
+    peerWords = 0;
+    words = [];
+    const myRole = app.myRole === 'host' ? 'host' : 'guest';
+    r.perPlayer.forEach((p) => {
+      const ws = Array.isArray(p.words) ? p.words : [];
+      if (p.role === myRole) mineWords += ws.length; else peerWords += ws.length;
+      words = words.concat(ws);
+    });
+  }
+  const items = WordCloud.fromWords(words);
+  const head = isCoop
+    ? 'TEAM CAPTURED ' + words.length + ' // 我 ' + mineWords + ' + 队友 ' + peerWords +
+      ' // ' + items.length + ' 种文字 // TEAM ' + (r.teamScore || 0)
+    : 'CAPTURED ' + words.length + ' // ' + items.length + ' 种文字 // SCORE ' + r.score;
+  D.mono(head, 20, 138, { size: 10, color: CFG.COLOR.muted });
   D.panel(20, 156, 350, 230, { fill: N.bgDeep, stroke: 'rgba(34,211,238,.28)', glow: 'rgba(34,211,238,.1)', glowBlur: 18, highlight: false });
   RB.drawCloud(items, 20, 156, 350, 230, { max: 30, noBg: true, theme: 'dark' });
   // 词条列表
@@ -461,8 +519,8 @@ function renderRank(app) {
     if (i < list.length - 1) D.rect(32, y + rowH - 1, 326, 1, 'rgba(148,163,184,.08)');
   });
 
-  // 底部：我的最高分（未上榜时也提示）
-  D.mono('我的最高分 ' + myBest, D.LOGICAL_W / 2, 590,
+  // 底部：我的最高分（未上榜时也提示）—— 个人榜只统计单人
+  D.mono('我的单人最高分 ' + myBest, D.LOGICAL_W / 2, 590,
     { size: 10, color: C.muted, align: 'center' });
 }
 
@@ -480,6 +538,13 @@ function renderTeamRank(app) {
       { size: 12, color: C.muted, align: 'center' });
     D.mono(cloudOn ? '完成一局组队后自动上榜' : '连接云端并组队玩一局后显示',
       D.LOGICAL_W / 2, 282, { size: 10, color: C.muted, align: 'center' });
+    // 上报是后台异步的：刚打完一局可能还没拉回来，给一个手动刷新入口
+    D.button('teamRankRefresh', '刷新榜单', 20, 386, 350, 40, { size: 11 });
+    const tr = app.teamRankReport;
+    if (tr && tr.ok === false) {
+      D.mono('上次上报失败：' + String(tr.error || 'unknown').slice(0, 40),
+        D.LOGICAL_W / 2, 446, { size: 9, color: C.magenta, align: 'center' });
+    }
     return;
   }
 
@@ -520,6 +585,7 @@ function renderTeamRank(app) {
 
   D.mono('组内成员相同即为同一组 · 一个人可以有多个组', D.LOGICAL_W / 2, 590,
     { size: 9, color: C.muted, align: 'center' });
+  D.button('teamRankRefresh', '刷新榜单', 20, 604, 350, 38, { size: 11 });
 }
 
 function renderDataCenter(app) {
@@ -530,6 +596,8 @@ function renderDataCenter(app) {
     : (app.cloudReady ? '云端读取失败 · 当前显示本地存档' : 'OFFLINE · 本地存档，未连接云端');
   sectionTitle('DATA VAULT // ' + (cloudOn ? 'CLOUD' : 'LOCAL'), '数据中心', sub);
   const p = app.profile;
+  // 单人战绩：个人最高分/个人榜只认这一组
+  D.mono('单人战绩 · 个人最高分只算单人', 20, 136, { size: 9, color: CFG.COLOR.cyan, letterSpacing: 1 });
   const stats = [
     ['总局数', String(p.totalGames || 0), CFG.COLOR.cyan],
     ['累计得分', String(p.totalScore || 0), CFG.COLOR.amber],
@@ -538,19 +606,34 @@ function renderDataCenter(app) {
   ];
   stats.forEach((s, i) => {
     const col = i % 2, row = Math.floor(i / 2);
-    const x = 20 + col * 178, y = 150 + row * 76;
-    D.panel(x, y, 170, 66, { fill: 'rgba(13,20,36,.9)', stroke: 'rgba(34,211,238,.25)' });
-    D.text(s[1], x + 85, y + 34, { size: 20, weight: '800', color: s[2], align: 'center', glow: s[2], blur: 10 });
-    D.mono(s[0], x + 85, y + 54, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+    const x = 20 + col * 178, y = 148 + row * 70;
+    D.panel(x, y, 170, 62, { fill: 'rgba(13,20,36,.9)', stroke: 'rgba(34,211,238,.25)' });
+    D.text(s[1], x + 85, y + 32, { size: 20, weight: '800', color: s[2], align: 'center', glow: s[2], blur: 10 });
+    D.mono(s[0], x + 85, y + 51, { size: 9, color: CFG.COLOR.muted, align: 'center' });
   });
 
-  D.mono('最近对局（最多 50 局）', 20, 322, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
-  const recs = (app.myRecords || []).slice(0, 4);
+  // 组队战绩：只作个人在组队里的明细，不混进上面的个人最高分
+  D.mono('组队战绩 · 只作明细，计入组队榜', 20, 296, { size: 9, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  D.panel(20, 306, 350, 52, { fill: 'rgba(13,20,36,.9)', stroke: 'rgba(244,114,182,.28)' });
+  const coop = [
+    ['组队局', String(p.coopGames || 0)],
+    ['组队分', String(p.coopScore || 0)],
+    ['组队吞字', String(p.coopWords || 0)],
+    ['组队最高', String(p.coopBest || 0)]
+  ];
+  coop.forEach((s, i) => {
+    const x = 20 + i * 87.5;
+    D.text(s[1], x + 43, 328, { size: 15, weight: '800', color: CFG.COLOR.magenta, align: 'center' });
+    D.mono(s[0], x + 43, 346, { size: 8, color: CFG.COLOR.muted, align: 'center' });
+  });
+
+  D.mono('最近对局（最多 50 局）', 20, 382, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  const recs = (app.myRecords || []).slice(0, 3);
   if (!recs.length) {
-    D.mono('NO LOG // 完成一局后自动记录', 20, 360, { size: 10, color: CFG.COLOR.muted });
+    D.mono('NO LOG // 完成一局后自动记录', 20, 410, { size: 10, color: CFG.COLOR.muted });
   } else {
     recs.forEach((r, i) => {
-      const y = 340 + i * 52;
+      const y = 398 + i * 52;
       D.panel(20, y, 350, 46, { fill: 'rgba(13,20,36,.8)', stroke: 'rgba(34,211,238,.22)', cut: 6 });
       D.mono((r.mode === 'coop_online' ? '联网双人' : '单人') + ' · ' + (r.duration || 0) + 's', 32, y + 19, { size: 9, color: CFG.COLOR.muted });
       D.text(String(r.score) + ' 分', 358, y + 19, { size: 13, weight: '700', color: CFG.COLOR.cyan, align: 'right' });

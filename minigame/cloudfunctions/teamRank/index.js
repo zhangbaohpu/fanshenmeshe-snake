@@ -49,6 +49,26 @@ exports.main = async (event, context) => {
     const raw = event.memberProfiles || {};
     members.forEach((m) => { profiles[m] = cleanProfile(raw[m]); });
     if (event.profile) profiles[OPENID] = cleanProfile(event.profile);
+    // 兜底：客户端早期把 memberProfiles 按 host/guest 作 key 传（而不是 openid），
+    // 会让档案全空、榜单上只剩分数没有昵称。这里按 openid 回查 players 补齐。
+    const missing = members.filter((m) => {
+      const p = profiles[m] || {};
+      return !p.nickName && !p.avatarUrl;
+    });
+    if (missing.length) {
+      try {
+        const res = await db.collection('players').where({ _openid: _.in(missing) }).get();
+        (res.data || []).forEach((p) => {
+          const cur = profiles[p._openid] || {};
+          profiles[p._openid] = {
+            nickName: cur.nickName || String(p.nickName || '').slice(0, 20),
+            avatarUrl: cur.avatarUrl || String(p.avatarUrl || '')
+          };
+        });
+      } catch (e) {
+        console.warn('[teamRank] 回查 players 补昵称失败', e);
+      }
+    }
 
     if (found.data && found.data.length) {
       const doc = found.data[0];

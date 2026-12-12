@@ -54,7 +54,9 @@ function createCloudAdapter() {
     async getMyProfile() {
       const res = await call('getMyProfile');
       return res && res.profile ? res.profile : {
-        best: 0, totalGames: 0, totalScore: 0, totalWords: 0, firstPlayAt: 0, lastPlayAt: 0,
+        best: 0, totalGames: 0, totalScore: 0, totalWords: 0,
+        coopBest: 0, coopGames: 0, coopScore: 0, coopWords: 0,
+        firstPlayAt: 0, lastPlayAt: 0,
         nickName: '', avatarUrl: ''
       };
     },
