@@ -902,11 +902,38 @@ function settleRound(record, source) {
     if (app.plugin) app.state = app.plugin.getState();
   } catch (e) { console.warn('[main] 结算时读状态失败', e); }
   switchScreen('result');
-  // 联网双人：两端各自跑确定性逻辑，全灭时各自走到这里结算自己的对局数据。
+  // 结束共享帧会话：只有房主做，而且延迟 —— 队友先死时若立刻 end，
+  // 房主还没收到「队友也死了」的那一两帧，就会永远卡在旁观状态、不进结算。
   if (app.netMode && app.lockstep) {
-    app.lockstep.endGame(); // 结束帧同步对局（幂等）
+    if (app.myRole === 'host') scheduleRoundEnd(1800);
+    else if (app.lockstep.stopLocal) app.lockstep.stopLocal();
   }
   persistGameOver(record);
+}
+
+let roundEndTimer = null;
+
+function clearRoundEnd() {
+  if (roundEndTimer) { clearTimeout(roundEndTimer); roundEndTimer = null; }
+}
+
+/**
+ * 延迟结束本回合的共享帧会话（房主专属）。
+ * 目的：给对端留出接收「双双阵亡」那几帧的时间 —— 一端先死时立即 stopLockStep / sync.end
+ * 会让另一端永远停在旁观画面，这是「队友失败后房主不进结算」的直接原因。
+ */
+function scheduleRoundEnd(delayMs) {
+  clearRoundEnd();
+  const round = lastRoomRound;
+  roundEndTimer = setTimeout(() => {
+    roundEndTimer = null;
+    if (lastRoomRound !== round) return;                 // 已经开了新回合，不要掐掉新会话
+    if (app.screen !== 'result' && app.screen !== 'roundCloud') return;
+    if (!app.lockstep) return;
+    Promise.resolve(app.lockstep.endGame()).catch((e) => {
+      console.warn('[main] 延迟结束帧会话失败', e);
+    });
+  }, delayMs || 1800);
 }
 
 /**
@@ -1629,6 +1656,14 @@ async function roomStart() {
     if (n2 < 2) { toast('队友不在房间，请等队友加入后再开始'); return; }
   }
   app.peerId = 'peer';
+  // 上一回合的共享帧会话若还开着（结算后 1.8s 才 end，用户可能更快点了再来一局），
+  // 先结束它 —— 否则新回合会撞上「服务端已在下帧」而被跳过，整局不动。
+  clearRoundEnd();
+  if (lastRoomRound && app.lockstep && app.lockstep.endGame) {
+    await Promise.resolve(app.lockstep.endGame()).catch((e) => {
+      console.warn('[main] 开局前结束上一回合失败（继续）', e);
+    });
+  }
   // ready 校验只对第一局有意义：结算页点「再来一局」时双方都还在房间里等着，
   // 再卡「双方都要点准备」会出现「点了没反应」（云端通道尤其明显）。
   const rematch = app.screen === 'result' || app.screen === 'roundCloud' || (lastRoomRound || 0) > 0;
@@ -1729,6 +1764,7 @@ async function startCoop(asHost, startOnly) {
 
 function leaveRoom() {
   clearFrameWatchdog();
+  clearRoundEnd();
   if (roomWatcher) { try { roomWatcher.close(); } catch (e) {} roomWatcher = null; }
   stopRoomPolling();
   clearHostSelfStart();

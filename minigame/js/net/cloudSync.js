@@ -770,6 +770,19 @@ function createCloudSync(opts) {
       };
     },
 
+    /** 队友端：只停本地轮询，不结束共享会话（房主可能还在等最后几帧） */
+    stopLocal() {
+      clearStartWait();
+      stopPolling();
+      gameStart = false;
+      frameStart = false;
+      resetFrames();
+      // 重新武装探测：等房主开下一回合时能收到 roundStarted（房主稍后会 end）
+      rearmProbeAfterGame();
+      console.log('[cloudSync] 本地停止推帧（队友结算，不结束共享会话）');
+      return true;
+    },
+
     endGame() {
       const was = gameStart;
       // 记下本回合已结束：结算页的 probe 不能把这一回合再通告成"新开局"

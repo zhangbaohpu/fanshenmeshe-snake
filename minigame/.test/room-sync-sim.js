@@ -348,5 +348,21 @@ const roomFn = sandbox.exports.main;
     '看门狗最多重试 2 次，之后明确提示退出重开');
   ok(/clearFrameWatchdog\(\)/.test(main), '结算/离房会解除看门狗');
 
+  console.log('[15] 结算时不要抢先结束共享帧会话（队友先死 → 房主卡旁观）');
+  const settleBody = main.slice(main.indexOf('function settleRound'),
+    main.indexOf('let roundEndTimer'));
+  ok(/app\.myRole === 'host'\) scheduleRoundEnd/.test(settleBody),
+    '只有房主结束共享帧会话，而且是延迟执行');
+  ok(/stopLocal/.test(settleBody) && !/app\.lockstep\.endGame\(\)/.test(settleBody),
+    '队友端只本地停轮询（stopLocal），不再立刻 endGame 掐断对端帧流');
+  ok(/function scheduleRoundEnd/.test(main) && /lastRoomRound !== round/.test(main) &&
+     /app\.screen !== 'result'/.test(main),
+    '延迟结束带守卫：已开新回合 / 已离开结算页就不再结束');
+  ok(/clearRoundEnd\(\)/.test(main), '离房与开局前会清掉待执行的延迟结束');
+  ok(/stopLocal\(\) \{/.test(fs.readFileSync(path.join(ROOT, 'js/net/cloudSync.js'), 'utf8')),
+    '云端通道提供 stopLocal（队友本地停轮询，不结束共享会话）');
+  ok(/开局前结束上一回合失败/.test(main),
+    '房主再来一局前先结束上一回合（避免新回合被「已在下帧」短路）');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });
