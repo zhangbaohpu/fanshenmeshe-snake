@@ -40,6 +40,17 @@ function cleanProfile(p) {
   return { nickName, avatarUrl };
 }
 
+// 成员平台标识（前端 wx.getDeviceInfo().platform 上报），只做白名单清洗。
+// 用途：决定本房间走哪条联机通道 —— 鸿蒙(ohos) 的微信帧同步帧引擎不存在
+// （uploadFrame 必抛 undefined），只要房间里有一台鸿蒙，就必须整体走云端定帧中转。
+function cleanPlatform(p) {
+  return String(p || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16);
+}
+function isOhos(p) { return /ohos|harmony/.test(String(p || '')); }
+function decideTransport(hostPlatform, guestPlatform) {
+  return (isOhos(hostPlatform) || isOhos(guestPlatform)) ? 'cloud' : 'lockstep';
+}
+
 async function findByCode(code) {
   const res = await db.collection(ROOM).where({ roomId: code, status: 'open' }).get();
   return (res.data && res.data[0]) || null;
@@ -73,6 +84,7 @@ exports.main = async (event, context) => {
     const accessInfo = typeof event.accessInfo === 'string' ? event.accessInfo.slice(0, 500) : '';
     const difficulty = (event.difficulty === 'hard' || event.difficulty === 'easy')
       ? event.difficulty : 'easy';
+    const hostPlatform = cleanPlatform(event.platform);
     await db.collection(ROOM).add({
       data: {
         roomId: code,
@@ -85,12 +97,18 @@ exports.main = async (event, context) => {
         guestProfile: { nickName: '', avatarUrl: '' },
         accessInfo,      // 帧同步房间凭证（仅成员可通过 get 读取）
         difficulty,      // 房主难度，队友加入时统一采用，保证两端确定性一致
+        // 联机通道：任一成员是鸿蒙 => 整个房间走云端定帧中转（帧同步在鸿蒙上不可用）
+        hostPlatform,
+        guestPlatform: '',
+        hostReady: false,
+        guestReady: false,
+        transport: decideTransport(hostPlatform, ''),
         createdAt: now,
         updatedAt: now,
         expireAt: now + TTL_MS
       }
     });
-    return { ok: true, code, hostProfile, difficulty };
+    return { ok: true, code, hostProfile, difficulty, transport: decideTransport(hostPlatform, '') };
   }
 
   if (action === 'join') {
@@ -103,7 +121,9 @@ exports.main = async (event, context) => {
       return { ok: false, error: 'room_full' };
     }
     const guestProfile = cleanProfile(event.profile);
-    const patch = { updatedAt: now, expireAt: now + TTL_MS };
+    const guestPlatform = cleanPlatform(event.platform) || room.guestPlatform || '';
+    const transport = decideTransport(room.hostPlatform || '', guestPlatform);
+    const patch = { updatedAt: now, expireAt: now + TTL_MS, guestPlatform, transport };
     if (guestProfile.nickName || guestProfile.avatarUrl) patch.guestProfile = guestProfile;
     if (room.members.indexOf(OPENID) < 0) {
       patch.members = _.push([OPENID]);
@@ -114,7 +134,11 @@ exports.main = async (event, context) => {
       hostProfile: room.hostProfile || { nickName: '', avatarUrl: '' },
       // 帧同步：队友拿 accessInfo 加入同一个帧同步房间；难度统一用房主的
       accessInfo: room.accessInfo || '',
-      difficulty: room.difficulty || 'easy'
+      difficulty: room.difficulty || 'easy',
+      // 联机通道：服务端按双方平台判定，前端据此选用 lockstep 或云端定帧中转
+      hostPlatform: room.hostPlatform || '',
+      guestPlatform,
+      transport
     };
   }
 
@@ -141,7 +165,31 @@ exports.main = async (event, context) => {
       accessInfo: room.accessInfo || '',
       difficulty: room.difficulty || 'easy',
       groupKey: room.groupKey || '',
+      hostPlatform: room.hostPlatform || '',
+      guestPlatform: room.guestPlatform || '',
+      hostReady: !!room.hostReady,
+      guestReady: !!room.guestReady,
+      transport: room.transport || decideTransport(room.hostPlatform, room.guestPlatform),
       updatedAt: room.updatedAt || 0
+    };
+  }
+
+  // 准备状态（云端定帧中转通道用；帧同步通道仍以 SDK memberList 为准）。
+  // 放在云端是为了让鸿蒙/安卓混合房间的准备状态有唯一可信来源。
+  if (action === 'ready') {
+    const code = String(event.code || '').trim().toUpperCase();
+    const room = await findByCode(code);
+    if (!room) return { ok: false, error: 'room_not_found' };
+    if (room.members.indexOf(OPENID) < 0) return { ok: false, error: 'not_member' };
+    const field = room.hostOpenid === OPENID ? 'hostReady' : 'guestReady';
+    const value = !!event.ready;
+    await db.collection(ROOM).doc(room._id).update({
+      data: { [field]: value, updatedAt: now, expireAt: now + TTL_MS }
+    });
+    return {
+      ok: true, field, ready: value,
+      hostReady: field === 'hostReady' ? value : !!room.hostReady,
+      guestReady: field === 'guestReady' ? value : !!room.guestReady
     };
   }
 
@@ -170,6 +218,9 @@ exports.main = async (event, context) => {
     // 一个用户可以属于不同组；同组可以反复开局累计数。
     const members = (room.members || []).slice().sort();
     const groupKey = members.join('|');
+    // 联机通道在开局时再判定一次（队友可能晚于建房加入，且平台可能与房主不同）：
+    // 任一成员是鸿蒙 => 整个房间走云端定帧中转。
+    const transport = decideTransport(room.hostPlatform || '', room.guestPlatform || '');
     // 帧同步下词池/双蛇/计分全由两端确定性逻辑产生，云端只分配回合号 +
     // 保存组队榜所需的 groupKey/members（get 会返回给两端）。
     await db.collection(ROOM).doc(room._id).update({
@@ -178,11 +229,14 @@ exports.main = async (event, context) => {
         round,
         groupKey,
         members,
+        transport,
+        // 新回合清掉上一回合的定帧基准（sync 云函数 begin 时会重新写入）
+        sync: null,
         updatedAt: now,
         expireAt: now + TTL_MS
       }
     });
-    return { ok: true, round, groupKey, members };
+    return { ok: true, round, groupKey, members, transport };
   }
 
   if (action === 'leave') {

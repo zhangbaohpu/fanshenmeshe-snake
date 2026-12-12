@@ -15,6 +15,12 @@ Thumbs.db
 .vscode/
 *.swp
 
+# 沙箱权限诊断产物（本机环境问题留下的备份/报告，不进仓库）
+.workbuddy/acl-report/
+
+# 本机临时下载的 gh CLI 安装脚本
+.gh-install/
+
 # Test artifacts
 .coverage/
 

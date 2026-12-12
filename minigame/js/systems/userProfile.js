@@ -12,11 +12,13 @@
  */
 
 let profile = null;          // { nickName, avatarUrl, gender, ... }
-let authButton = null;       // wx.createUserInfoButton 返回的实例
+let authButton = null;       // wx.createUserInfoButton 返回的实例（常驻，不销毁）
 let onChange = null;
 let available = false;
 let avatarImage = null;      // 已加载的头像图片对象
 let avatarSrc = '';
+let pendingResolvers = [];   // 等待下一次 onTap 的 requestAuth 调用方
+let unsupportedLogged = false; // 环境不支持时只提示一次，避免切页刷日志;
 
 function getProfile() { return profile; }
 
@@ -94,48 +96,80 @@ function trySilent() {
 }
 
 /**
- * 在指定屏幕位置创建透明授权按钮（覆盖 Canvas 上的「授权头像昵称」热区）。
+ * 创建（或复用）透明授权按钮，覆盖在 Canvas 右上角头像徽章上。
+ *
+ * 关键：**按钮常驻，不销毁**。旧实现是「用户点热区 -> 才创建按钮 -> 用户再点一次
+ * 按钮才真正授权」，所以每次授权都要点两次。现在启动时就建好按钮，用户点一下
+ * 徽章就直接落在原生按钮上，一次点击完成授权（已授权时再点也是一次覆盖授权）。
+ *
+ * 按钮做成完全透明：头像昵称由 Canvas 绘制并透出，按钮只负责承接点击手势。
  * 坐标用设备像素；调用方用 D.LOGICAL_W/H 与 screen scale 换算。
  * @param {object} rect {left, top, width, height} 设备像素
+ * @returns {boolean} 按钮是否可用
+ */
+function ensureButton(rect) {
+  if (typeof wx === 'undefined' || typeof wx.createUserInfoButton !== 'function') {
+    if (!unsupportedLogged) {
+      console.warn('[userProfile] 当前环境不支持 createUserInfoButton');
+      unsupportedLogged = true;
+    }
+    available = false;
+    return false;
+  }
+  const style = Object.assign({
+    left: 0, top: 0, width: 200, height: 44,
+    // 完全透明：头像昵称由 Canvas 绘制透出，按钮只承接点击手势。
+    // text 留空格而非空串（部分基础库空串不渲染按钮区域），fontSize 取合法最小值。
+    backgroundColor: 'rgba(0,0,0,0)', color: 'rgba(0,0,0,0)',
+    textAlign: 'center', fontSize: 12, lineHeight: 44, borderRadius: 22
+  }, rect || {});
+
+  // 已存在：只更新位置/尺寸，绝不重建（重建会把正在进行的点击打断）
+  if (authButton) {
+    try { authButton.style = style; } catch (e) {}
+    available = true;
+    return true;
+  }
+
+  try {
+    authButton = wx.createUserInfoButton({ type: 'text', text: ' ', style: style });
+    available = true;
+    authButton.onTap((res) => {
+      const u = res && res.userInfo;
+      const resolvers = pendingResolvers;
+      pendingResolvers = [];
+      if (u && (u.nickName || u.avatarUrl)) {
+        // 用户主动点击授权 = 覆盖云端旧资料，允许覆盖当前 profile
+        profile = u;
+        avatarImage = null;   // 新头像可能已变更，清掉旧图缓存
+        avatarSrc = '';
+        notify('auth');
+        console.log('[userProfile] 授权成功', u.nickName);
+        resolvers.forEach((fn) => { try { fn(profile); } catch (e) {} });
+      } else {
+        console.warn('[userProfile] 用户未授权', res && res.errMsg);
+        resolvers.forEach((fn) => { try { fn(null); } catch (e) {} });
+      }
+      // 不销毁按钮：保留它，用户下次点徽章仍是一次点击覆盖授权
+    });
+    console.log('[userProfile] 授权按钮已就绪（常驻）');
+    return true;
+  } catch (e) {
+    authButton = null;
+    available = false;
+    console.warn('[userProfile] 创建授权按钮失败', e);
+    return false;
+  }
+}
+
+/**
+ * 兼容旧调用：确保按钮存在，并返回「下一次点击授权」的结果。
+ * 现在按钮常驻，正常情况下用户点徽章即完成授权，无需先调本函数。
  */
 function requestAuth(rect) {
   return new Promise((resolve) => {
-    if (typeof wx === 'undefined' || typeof wx.createUserInfoButton !== 'function') {
-      console.warn('[userProfile] 当前环境不支持 createUserInfoButton');
-      resolve(null);
-      return;
-    }
-    destroyButton();
-    // 按钮做成可见的「授权头像昵称」，用户一眼能看到并直接点一次完成授权。
-    // 旧版是完全透明的按钮，用户看不到、也不知道要再点一次，是「看不到头像」的主因。
-    const style = Object.assign({
-      left: 0, top: 0, width: 200, height: 44,
-      backgroundColor: 'rgba(34,211,238,0.12)', color: '#22D3EE',
-      textAlign: 'center', fontSize: 11, lineHeight: 44, borderRadius: 22
-    }, rect || {});
-
-    try {
-      authButton = wx.createUserInfoButton({ type: 'text', text: '授权头像昵称', style: style });
-      available = true;
-      authButton.onTap((res) => {
-        const u = res && res.userInfo;
-        if (u && (u.nickName || u.avatarUrl)) {
-          // 用户主动点击授权 = 覆盖云端旧资料，允许覆盖当前 profile
-          profile = u;
-          notify('auth');
-          console.log('[userProfile] 授权成功', u.nickName);
-          destroyButton();
-          resolve(profile);
-        } else {
-          console.warn('[userProfile] 用户未授权', res && res.errMsg);
-          resolve(null);
-        }
-      });
-      console.log('[userProfile] 授权按钮已就绪');
-    } catch (e) {
-      console.warn('[userProfile] 创建授权按钮失败', e);
-      resolve(null);
-    }
+    if (!ensureButton(rect)) { resolve(null); return; }
+    pendingResolvers.push(resolve);
   });
 }
 
@@ -155,6 +189,6 @@ function destroyButton() {
 }
 
 module.exports = {
-  getProfile, getAvatarImage, setChangeListener, restoreProfile, trySilent, requestAuth,
-  showButton, isButtonAvailable, destroyButton
+  getProfile, getAvatarImage, setChangeListener, restoreProfile, trySilent,
+  ensureButton, requestAuth, showButton, isButtonAvailable, destroyButton
 };

@@ -88,9 +88,119 @@ function createLockstep() {
   let heartbeatCount = 0;
   let receivedFrames = 0;    // 诊断：累计收到的服务端帧数
   let lockStepError = '';    // 诊断：SDK 内部帧同步错误（onLockStepError / 生命周期异常）
+  let bindFailures = [];     // 诊断：监听注册失败的 API 列表（平台能力缺失的直接证据）
+  let bindErrors = [];       // 诊断：绑定失败详情（API:类型:抛错原文），定案鸿蒙平台限制用
+  let reboundCount = 0;      // 诊断：登录/进房/开局后重绑成功的监听数
+  // 诊断：上行（uploadFrame）成败 —— 鸿蒙上若连上传都失败，服务端会判定本机离线
+  // （game.json offlineTimeLength=10000ms）并停止向本机推帧，表现为 recv 恒为 0。
+  let uploadOkCount = 0;
+  let uploadFailCount = 0;
+  let uploadErrText = '';
+  // 帧通道判定：连续多次上传都以「SDK 内部对象 undefined / 不支持」失败，说明
+  // 当前平台的 lockstep 引擎根本不存在（鸿蒙实测：uploadFrame 抛
+  // "Cannot read properties of undefined"），继续等帧毫无意义，必须明确告诉用户。
+  let uploadConsecutiveFail = 0;
+  let frameChannelBroken = false;
+  // 零帧重连兜底：监听已全部绑上、startGame 已被服务端受理，却一帧都收不到时，
+  // 用官方 reconnect 重入帧通道（每局最多 1 次，避免反复重连把会话弄脏）。
+  let noFrameTimer = null;
+  let noFrameRecoverCount = 0;
+  let noFrameErrText = '';
+  const NO_FRAME_RECOVER_MS = (typeof globalThis !== 'undefined' && globalThis.__NO_FRAME_RECOVER_MS__) || 8000;
+
+  /**
+   * 统一上传入口：同步抛错和 Promise reject 都要留痕。
+   * 旧实现心跳里 `catch {}` 直接吞掉、uploadInput 只 catch 同步异常 —— 鸿蒙上
+   * 若 uploadFrame 是「返回 rejected Promise」，诊断条完全看不出上行已经坏了。
+   */
+  function noteUploadFail(e, label) {
+    uploadFailCount++;
+    uploadConsecutiveFail++;
+    uploadErrText = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
+    console.warn('[lockstep] uploadFrame 失败（' + label + '）', e);
+    // 连续 3 次都以「SDK 内部对象 undefined / 接口不支持」失败 → 判定本平台没有
+    // lockstep 引擎，继续等帧没有意义，通知上层给用户一个明确结论。
+    if (!frameChannelBroken && uploadConsecutiveFail >= 3 &&
+        /undefined|not supported|is not a function|not implemented/i.test(uploadErrText)) {
+      frameChannelBroken = true;
+      console.warn('[lockstep] 帧通道不可用（平台无 lockstep 引擎）：' + uploadErrText);
+      emit('frameChannelBroken', { err: uploadErrText, count: uploadFailCount });
+    }
+  }
+
+  function safeUpload(actionList, label) {
+    if (!server || typeof server.uploadFrame !== 'function') {
+      noteUploadFail('uploadFrame:missing', label);
+      return false;
+    }
+    try {
+      const p = server.uploadFrame({ actionList: actionList });
+      uploadOkCount++;
+      if (p && typeof p.then === 'function') {
+        p.then(() => { uploadConsecutiveFail = 0; }, (e) => noteUploadFail(e, label));
+      } else {
+        uploadConsecutiveFail = 0;
+      }
+      return true;
+    } catch (e) {
+      noteUploadFail(e, label);
+      return false;
+    }
+  }
+
+  function clearNoFrameRecover() {
+    if (noFrameTimer) { clearTimeout(noFrameTimer); noFrameTimer = null; }
+  }
+
+  function armNoFrameRecover(round) {
+    clearNoFrameRecover();
+    noFrameTimer = setTimeout(() => {
+      noFrameTimer = null;
+      if (receivedFrames > 0 || !gameStart || !inited || !accessInfo) return;
+      if (bindFailures.length) return;                 // 监听都没绑上，先靠重绑而不是重连
+      if (noFrameRecoverCount >= 1) return;            // 每局只试一次
+      if (typeof server.reconnect !== 'function') {
+        noFrameErrText = 'reconnect:missing';
+        return;
+      }
+      noFrameRecoverCount++;
+      console.warn('[lockstep] 监听已全绑但 0 帧，尝试官方 reconnect 重入帧通道');
+      try {
+        Promise.resolve(server.reconnect({ accessInfo })).then((res) => {
+          reconnectMaxFrameId = (res && res.maxFrameId) || svrFrameIndex;
+          reconnecting = true;
+          emit('noFrameReconnect', { round, ok: true });
+        }).catch((e) => {
+          noFrameErrText = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
+          console.warn('[lockstep] 零帧重连失败', e);
+          emit('noFrameReconnect', { round, ok: false, err: noFrameErrText });
+        });
+      } catch (e) {
+        noFrameErrText = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
+        console.warn('[lockstep] 零帧重连抛错', e);
+      }
+    }, NO_FRAME_RECOVER_MS);
+  }
+  let bindHandlers = null;   // 监听回调实例表（重绑时复用同一批，避免重复注册）
+  const boundNames = {};     // 已成功绑定的监听名（重绑只补失败项，绝不重复绑）
   let serverStarted = false; // 诊断：onGameStart 真正到达（服务端已开局下帧），区别于本地调用过 startGame
   let startErrCode = 0;      // 诊断：startGame 返回的业务码（0=成功，如 4014=状态异常）
   let startCallCount = 0;    // 诊断：startGame 实际调用次数（幂等守卫是否挡住重试）
+  let startSkipCount = 0;    // 诊断：因服务端已在下帧而跳过的 startGame 次数
+  let startFailText = '';    // 诊断：startGame 被 reject 的原始原因（业务码之外的情况）
+  let startAccepted = false; // 诊断：服务端是否已受理本机 startGame
+  let alreadyStarted = false; // 服务端已由对端先开局（本机 startGame 被拒 already started）
+
+  /**
+   * startGame 被拒但服务端其实已经在开局。
+   * startPercent=0 的官方语义是「只要有一个人调用 startGame 服务端就下帧」，所以
+   * 两端都调时，**后调的那一端必然拿到 game already started**。这不是失败：
+   * 旧代码把它当失败回滚（gameStart=false / 清空帧缓冲 / 停心跳），本机 uploadInput
+   * 随即被判「帧同步未连接」而丢输入 —— 这是「对端在动、本机不动」的自伤来源。
+   */
+  function isAlreadyStarted(msg) {
+    return /already\s*started|has\s*started|game\s*is\s*started|started\s*already/i.test(String(msg || ''));
+  }
   // 开局看门狗：startGame 返回成功但服务端首帧来得慢时（真机 UDP 首帧常慢于 3s），
   // 温和补发一次 startGame（startPercent=0 下幂等安全），帮服务端重新推一次帧节奏。
   // 【本轮根因·重要】绝不能在这里 logout/login：微信 SDK 的 logout 会把本机踢出
@@ -115,8 +225,44 @@ function createLockstep() {
    * 上一个 Promise 落地后才发起下一个。高频的 uploadFrame 不进此队列。
    */
   let sdkTail = Promise.resolve();
-  function sdkChain(fn) {
-    const next = sdkTail.then(fn, fn); // 上一步失败也继续，不让队列卡死
+  // 队列超时保护：真机上 SDK 的个别调用（尤其 startGame / endGame）可能既不 resolve
+  // 也不 reject。一旦卡住，整条串行队列后面的调用全部饿死 —— 表现就是「本地 calls:1
+  // 但 startGame 实际没发出去 / 房主画面不动」。这里给每个队列调用套超时，
+  // 超时后放行队列并抛错，让上层回滚 + 走有限兜底，而不是永久卡死。
+  const SDK_CALL_TIMEOUT_MS = (typeof globalThis !== 'undefined' && globalThis.__SDK_CALL_TIMEOUT_MS__) || 8000;
+  let sdkTimeoutCount = 0;   // 诊断：SDK 队列调用超时次数
+  let broadcastRecvCount = 0; // 诊断：收到的房间广播次数（验证自己发的广播是否回环）
+
+  function withTimeout(promise, label) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        sdkTimeoutCount++;
+        const err = new Error('sdk_timeout:' + (label || 'sdk'));
+        err.isSdkTimeout = true;
+        console.warn('[lockstep] SDK 调用超时 ' + (label || '') + '（第 ' + sdkTimeoutCount + ' 次）');
+        emit('sdkTimeout', { label: label || 'sdk', count: sdkTimeoutCount });
+        reject(err);
+      }, SDK_CALL_TIMEOUT_MS);
+      Promise.resolve(promise).then((v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      }, (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+  }
+
+  function sdkChain(fn, label) {
+    const run = () => withTimeout(Promise.resolve().then(fn), label);
+    const next = sdkTail.then(run, run); // 上一步失败也继续，不让队列卡死
     sdkTail = next.catch(() => {});
     return next;
   }
@@ -142,7 +288,7 @@ function createLockstep() {
     return null;
   }
 
-  function bindServerEvents() {
+  function buildHandlers() {
     hSyncFrame = onSyncFrame.bind(null);
     hRoomInfo = (res) => { roomInfo = normalizeRoomInfo(res); emit('roomInfo', roomInfo); };
     // 只有 onGameStart 真正到达，才证明服务端已开局并开始下帧；
@@ -153,6 +299,7 @@ function createLockstep() {
     // 官方 onBroadcast 只依赖"收到广播"这一事件本身（demo 里直接 startGame）。
     // 这里做宽松解析，兼容 payload 被平台包成 {data:{msg}} 或直接字符串的情况。
     hBroadcast = (res) => {
+      broadcastRecvCount++;
       let msg = '';
       let round = 0;
       if (typeof res === 'string') msg = res;
@@ -187,20 +334,76 @@ function createLockstep() {
       // 对局中断线：立即尝试重连，靠 maxFrameId 补帧
       if (gameStart && res && res.type === 'game') doReconnect();
     };
-    try {
-      server.onSyncFrame(hSyncFrame);
-      server.onRoomInfoChange(hRoomInfo);
-      server.onGameStart(hGameStart);
-      server.onGameEnd(hGameEnd);
-      server.onBroadcast(hBroadcast);
-      server.onDisconnect(hDisconnect);
-      server.onLogout(hLogout);
-      // onLockStepError 在部分低版本基础库不存在，放最后单独兜底，
-      // 避免它缺失导致前面几个监听都没绑上。
-      if (typeof server.onLockStepError === 'function') {
-        server.onLockStepError(hLockError);
+    // 【关键修复】逐个独立绑定！
+    // 旧实现把 7 个 onXxx 放在同一个 try/catch：只要其中一个在当前平台不存在或抛错，
+    // 后面的监听全部静默不绑。真机表现就是「房间服务正常（getRoomInfo 直调可用、
+    // mem:2），但 bc:0 / srv:0 / recv:0 —— 广播、onGameStart、帧一个都收不到」，
+    // 正好是鸿蒙端「房主完全不动」的形态。
+    // 现在每个监听单独 try/catch，失败记入 bindFailures 并在诊断条暴露。
+    bindHandlers = [
+      ['onSyncFrame', hSyncFrame],
+      ['onRoomInfoChange', hRoomInfo],
+      ['onGameStart', hGameStart],
+      ['onGameEnd', hGameEnd],
+      ['onBroadcast', hBroadcast],
+      ['onDisconnect', hDisconnect],
+      ['onLogout', hLogout],
+      ['onLockStepError', hLockError]
+    ];
+    bindServerEvents();
+  }
+
+  /**
+   * 绑定（或重绑）尚未成功的监听。
+   *
+   * 【鸿蒙真机实测】init 阶段绑定时 `onSyncFrame:throw`、`onDisconnect:throw` ——
+   * API 存在但调用抛异常（不是 missing）。这说明鸿蒙很可能要求「先 login / 进房间」
+   * 之后才能注册帧监听，而不是平台没有帧下行通道。因此绑定失败不能一次定死：
+   * login 成功后、createRoom / joinRoom 成功后、startGame 成功后都会调用本函数重试，
+   * 只补失败项、已绑定的绝不重复绑（重复注册会导致同一帧被回调多次）。
+   *
+   * @param {string} reason 触发重绑的时机，仅用于日志/诊断
+   * @returns {number} 本次新绑定成功的监听数
+   */
+  function bindServerEvents(reason) {
+    if (!server || !bindHandlers) return 0;
+    let newlyBound = 0;
+    const stillFailing = [];
+    const stillErrors = [];
+    bindHandlers.forEach(([name, fn]) => {
+      if (boundNames[name]) return; // 已成功绑定过，绝不重复绑
+      if (typeof server[name] !== 'function') {
+        stillFailing.push(name + ':missing');
+        stillErrors.push(name + ':missing');
+        console.warn('[lockstep] 监听 API 缺失：' + name + '（当前平台不支持）');
+        return;
       }
-    } catch (e) { console.warn('[lockstep] bind events failed', e); }
+      try {
+        server[name](fn);
+        boundNames[name] = true;
+        newlyBound++;
+      } catch (e) {
+        const msg = (e && (e.errMsg || e.message)) || String(e);
+        stillFailing.push(name + ':throw');
+        stillErrors.push(name + ':throw ' + String(msg).slice(0, 60));
+        console.warn('[lockstep] 绑定 ' + name + ' 失败' + (reason ? '（' + reason + '）' : ''), e);
+      }
+    });
+    bindFailures = stillFailing;
+    bindErrors = stillErrors;
+    if (stillFailing.length) {
+      lockStepError = 'bind:' + stillFailing.join(',');
+      emit('lockStepError', lockStepError);
+    } else if (newlyBound) {
+      // 全部绑定成功：清掉之前记下的 bind 错误，避免诊断条一直标红误导
+      lockStepError = '';
+    }
+    if (newlyBound) {
+      reboundCount += newlyBound;
+      console.log('[lockstep] 监听重绑成功 ' + newlyBound + ' 个' + (reason ? '（' + reason + '）' : ''));
+      emit('rebind', { reason: reason || '', count: newlyBound, remaining: stillFailing.slice() });
+    }
+    return newlyBound;
   }
 
   /**
@@ -211,11 +414,10 @@ function createLockstep() {
     if (heartbeatTimer) return;
     heartbeatTimer = setInterval(() => {
       if (!gameStart) { stopHeartbeat(); return; }
-      try {
-        server.uploadFrame({
-          actionList: [JSON.stringify({ e: 'HB', id: selfClientId, c: ++heartbeatCount })]
-        });
-      } catch (e) { /* 心跳失败不影响逻辑，下一拍重试 */ }
+      // 帧监听若仍未绑上（鸿蒙 onSyncFrame:throw 可能是时序相关），每秒再试一次，
+      // 只补失败项、已绑定的不重复注册。对局中补绑成功后下一帧即可正常接收。
+      if (bindFailures.length) bindServerEvents('heartbeat');
+      safeUpload([JSON.stringify({ e: 'HB', id: selfClientId, c: ++heartbeatCount })], 'heartbeat');
     }, 1000);
   }
 
@@ -227,6 +429,11 @@ function createLockstep() {
     if (!res) return;
     // 收到真实帧即证明服务端已开局，停掉看门狗避免多余自愈
     stopStartWatchdog();
+    clearNoFrameRecover();
+    // 关键（对称开局兜底）：startPercent=0 下「任意一名成员 startGame」服务端就会下帧，
+    // 另一端即使自己没调过 startGame 也会收到帧。此时必须把本地 gameStart 置真，
+    // 否则 uploadInput 会被判成「帧同步未连接」而丢输入 —— 正是「一端不动」的形态。
+    if (!gameStart) { gameStart = true; startHeartbeat(); }
     svrFrameIndex = res.frameId || 0;
     receivedFrames++;
     frames.push(res);
@@ -286,6 +493,15 @@ function createLockstep() {
       startWatchdogTimer = null;
       // 已经收到帧或已在推进：说明开局成功，无需补发
       if (serverStarted || receivedFrames > 0 || frameStart) return;
+      // 服务端已由对端先开局（本机拿到 already started）：再补发只会重复被拒，
+      // 且补发前的「清空帧缓冲 + gameStart=false」正是把本机弄成不动的原因。
+      // 注意只对 already started 抑制；errCode:0 的慢首帧仍需保留补发兜底。
+      if (alreadyStarted) {
+        console.warn('[lockstep] 服务端已开局但本机仍无帧（bind=' +
+          (bindFailures.join(',') || 'none') + '），停止补发');
+        emit('startStalled', { round, reason: 'accepted-no-frame' });
+        return;
+      }
       if (!inited || !accessInfo || !gameStart) return;
       if (startRetryCount >= START_MAX_RETRY) {
         console.warn('[lockstep] 开局补发已达上限(' + startRetryCount + ')，仍无帧');
@@ -338,7 +554,7 @@ function createLockstep() {
       if (inited) return true;
       try {
         server = wx.getGameServerManager();
-        bindServerEvents();
+        buildHandlers();   // 构建回调并首次绑定（失败的监听会在 login/进房/开局后重绑）
         bindWxEvents();
         inited = true;
         return true;
@@ -355,6 +571,8 @@ function createLockstep() {
     login() {
       if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
       return Promise.resolve(server.login()).then((res) => {
+        // 鸿蒙实测：init 阶段 onSyncFrame/onDisconnect 注册会 throw，登录后重绑一次
+        bindServerEvents('after-login');
         // 若上次有未结束的对局，给出提示（由业务层决定是否重连）
         if (typeof server.getLastRoomInfo === 'function') {
           return Promise.resolve(server.getLastRoomInfo()).then((last) => {
@@ -377,8 +595,8 @@ function createLockstep() {
       if (!inited) return Promise.resolve(null);
       sessionRebuildCount++;
       console.log('[lockstep] rebuildSession #' + sessionRebuildCount + ' (logout→login)');
-      return sdkChain(() => Promise.resolve(typeof server.logout === 'function' ? server.logout() : null))
-        .then(() => sdkChain(() => Promise.resolve(server.login())))
+      return sdkChain(() => Promise.resolve(typeof server.logout === 'function' ? server.logout() : null), 'logout')
+        .then(() => sdkChain(() => Promise.resolve(server.login()), 'login'))
         .then((res) => { sdkGameEnded = false; return res; })
         .catch((e) => { console.warn('[lockstep] rebuildSession fail', e); return null; });
     },
@@ -390,8 +608,13 @@ function createLockstep() {
       const doCreate = () => sdkChain(() => Promise.resolve(server.createRoom({
         maxMemberNum: 2,
         startPercent: 0,
-        needUserInfo: true   // 与官方 demo 一致：memberList 带 isReady/role，供双方准备状态判断
-      })));
+        // 必须为 false！官方语义：true 时「每个加入房间的人必须授权过用户信息」，
+        // 而微信的授权记录随小程序删除一起清空——即使我们已从云数据库恢复了
+        // 头像昵称，SDK 仍判定「未授权」并直接报错（提示需要 userprofile）。
+        // 房间内头像昵称我们走云端 updateRoomProfile -> app.roomProfiles，
+        // memberList 的 isReady/role 不依赖 needUserInfo，关掉它没有任何损失。
+        needUserInfo: false
+      })), 'createRoom');
       return doCreate().then((res) => {
         const data = (res && res.data) || {};
         accessInfo = data.accessInfo || '';
@@ -400,6 +623,7 @@ function createLockstep() {
         mySeat = 0; // 房主固定 seat 0
         lockStepError = ''; // 新房间开始，清掉上一局遗留的 SDK 错误
         sdkGameEnded = false;
+        bindServerEvents('after-createRoom'); // 进房后重绑（鸿蒙可能要求进房才能注册帧监听）
         return { accessInfo, clientId: selfClientId, seat: 0 };
       }).catch((e) => {
         // 自愈：stopLockStep/undefined 是 SDK 单例脏状态的已知信号。
@@ -436,11 +660,12 @@ function createLockstep() {
     /** 加入房间：accessInfo 由业务层通过 5 位短码从云端换取 */
     joinRoom(code) {
       if (!inited) return Promise.reject(new Error('lockstep_not_inited'));
-      return sdkChain(() => Promise.resolve(server.joinRoom({ accessInfo: code }))).then((res) => {
+      return sdkChain(() => Promise.resolve(server.joinRoom({ accessInfo: code })), 'joinRoom').then((res) => {
         const data = (res && res.data) || {};
         accessInfo = code;
         selfClientId = data.clientId || 0;
         lockStepError = '';
+        bindServerEvents('after-joinRoom'); // 进房后重绑
         return { clientId: selfClientId, accessInfo };
       });
     },
@@ -541,11 +766,26 @@ function createLockstep() {
       if (!inited) return Promise.resolve(null);
       const r = Number(round) || 0;
       if (r && activeRound === r && gameStart) return Promise.resolve(null);
+      // 服务端已经在下帧（startPercent=0：对端先调用了 startGame）——本机绝不能再调。
+      // 重复调用可能返回「房间状态异常」类错误码，而错误码会把本地已正常的会话回滚，
+      // 反而把一端弄成不动。直接采用现状：只认领回合号与心跳，不动帧缓冲。
+      if (serverStarted || frameStart) {
+        activeRound = r || activeRound;
+        gameStart = true;
+        startSkipCount++;
+        startHeartbeat();
+        console.log('[lockstep] 服务端已开局，跳过重复 startGame round=' + r + ' seat=' + mySeat);
+        return Promise.resolve(null);
+      }
       // 全新回合（非自愈重发）清零重试计数与自愈标记
       if (r !== lastHealRound) { startRetryCount = 0; lastHealRound = 0; }
+      noFrameRecoverCount = 0;   // 每局只允许一次零帧重连
+      noFrameErrText = '';
       activeRound = r;
       gameStart = true;
       serverStarted = false; // 新回合等待 onGameStart 到达才置真
+      startAccepted = false;
+      alreadyStarted = false; // 新回合重新判定，不能沿用上一局的结论
       frameStart = false;
       frames.length = 0;
       currFrameIndex = 0;
@@ -556,12 +796,27 @@ function createLockstep() {
       // 进串行队列：一般不会与房间生命周期并发，但保证 startGame 不会插在
       // 上一次 endGame/leaveRoom 中间（真机快速点「开始」时可能发生）。
       startCallCount++;
-      return sdkChain(() => Promise.resolve(server.startGame())).then((res) => {
+      return sdkChain(() => Promise.resolve(server.startGame()), 'startGame').then((res) => {
+        // 帧通道在开局瞬间才真正建立：这是鸿蒙注册 onSyncFrame 的最后一个时机，
+        // 开局成功后立刻补绑一次（已绑定的不会重复绑）。
+        bindServerEvents('after-startGame');
         // server.startGame() 可能以 errCode 形式返回业务失败（如 4014：房间状态异常）。
         // 旧代码不检查 errCode，导致本地 gameStart=true、开始心跳，但服务端根本没下帧，
         // 诊断显示 start:1 假象而 recv:0 —— 正是本次「房主画面不动」的误导源头。
         const ec = res && res.errCode !== undefined ? Number(res.errCode) : 0;
         if (ec !== 0) {
+          // 服务端已开局（对端先调成功）：不是失败，保持开帧状态等帧即可
+          const emsg = (res && (res.errMsg || res.msg)) || '';
+          if (isAlreadyStarted(emsg) || isAlreadyStarted(String(ec))) {
+            startAccepted = true;
+            alreadyStarted = true;
+            serverStarted = true;
+            startErrCode = 0;
+            startHeartbeat();
+            emit('startAlreadyStarted', { round: r });
+            console.log('[lockstep] 服务端已开局（errCode=' + ec + '），本机保持开帧等帧');
+            return res;
+          }
           startErrCode = ec;
           gameStart = false;
           frameStart = false;
@@ -572,19 +827,48 @@ function createLockstep() {
           return res;
         }
         startErrCode = 0;
+        startAccepted = true;
         startHeartbeat(); // 本地确认已发起，立即开始心跳（onGameStart 事件到达时会幂等复用）
         // 武装看门狗：若 N ms 内服务端仍未真正下帧，触发会话重建自愈。
         // 收到 onGameStart 或第一帧时会自动解除（见 hGameStart / onSyncFrame）。
-        if (!serverStarted && receivedFrames === 0) armStartWatchdog(r);
+        if (!serverStarted && receivedFrames === 0) {
+          armStartWatchdog(r);
+          armNoFrameRecover(r); // 更慢一档：补发无效时用官方 reconnect 重入帧通道
+        }
         console.log('[lockstep] startGame ok round=' + r + ' seat=' + mySeat + ' res=' +
           (res && res.errCode !== undefined ? 'errCode=' + res.errCode : 'ok'));
         return res;
       }).catch((e) => {
+        // 关键（真机鸿蒙房主 START FAIL: game already started）：
+        // startPercent=0 下对端先调 startGame 成功，服务端已在下帧，本机再调必然被拒。
+        // 这【不是失败】——旧代码一律回滚 gameStart=false / 清帧缓冲 / 停心跳，
+        // 本机 uploadInput 立刻被判「帧同步未连接」丢输入，正是「队友动、房主不动」的自伤来源。
+        // 现在保持开帧状态等帧，只记录留痕。
+        const msg = (e && (e.errMsg || e.message)) || String(e);
+        if (isAlreadyStarted(msg)) {
+          startAccepted = true;
+          alreadyStarted = true;
+          serverStarted = true;
+          startErrCode = 0;
+          startFailText = '';
+          gameStart = true;
+          startHeartbeat();
+          bindServerEvents('after-startGame-rejected'); // 对端已开局，帧通道此时应已建立
+          armNoFrameRecover(r); // 监听全绑上仍 0 帧 → 8s 后官方 reconnect 兜底一次
+          emit('startAlreadyStarted', { round: r, msg });
+          console.log('[lockstep] 服务端已开局（' + msg.slice(0, 40) + '），本机保持开帧等帧');
+          return null;
+        }
         gameStart = false;
         frameStart = false;
         activeRound = 0;
         stopHeartbeat();
+        // 关键：reject（不是业务码）也要留痕。真机鸿蒙房主 calls:3 / heal:2 但 err:0、
+        // call:0 —— 说明 startGame 是被 reject 的，诊断条却看不出原因。
+        startFailText = msg;
+        lockStepError = 'startGame:' + msg.slice(0, 40);
         emit('startFail', e);
+        emit('lockStepError', lockStepError);
         console.warn('[lockstep] startGame fail', e);
         throw e;
       });
@@ -593,12 +877,7 @@ function createLockstep() {
     /** 上传一帧输入：actionList = [{p, a}] */
     uploadInput(seat, dirCode) {
       if (!inited || !gameStart) return false;
-      try {
-        server.uploadFrame({
-          actionList: [JSON.stringify({ p: seat, a: dirCode })]
-        });
-        return true;
-      } catch (e) { console.warn('[lockstep] uploadFrame failed', e); return false; }
+      return safeUpload([JSON.stringify({ p: seat, a: dirCode })], 'input');
     },
 
     /**
@@ -607,12 +886,8 @@ function createLockstep() {
      */
     uploadControl(code) {
       if (!inited || !gameStart || mySeat !== 0) return false;
-      try {
-        server.uploadFrame({
-          actionList: [JSON.stringify({ p: 0, id: hostClientId || selfClientId, e: 'CTRL', c: code })]
-        });
-        return true;
-      } catch (e) { console.warn('[lockstep] uploadControl failed', e); return false; }
+      return safeUpload(
+        [JSON.stringify({ p: 0, id: hostClientId || selfClientId, e: 'CTRL', c: code })], 'control');
     },
 
     /**
@@ -634,7 +909,7 @@ function createLockstep() {
         return Promise.resolve(null);
       }
       sdkGameEnded = true;
-      return sdkChain(() => Promise.resolve(server.endGame())).then((res) => {
+      return sdkChain(() => Promise.resolve(server.endGame()), 'endGame').then((res) => {
         if (res && res.errCode !== undefined && res.errCode !== 0) {
           const msg = 'stopLockStep:fail ' + res.errCode;
           lockStepError = msg;
@@ -660,7 +935,7 @@ function createLockstep() {
       const arg = role === 'host'
         ? { accessInfo, assignToMinPosNum: true }
         : { accessInfo };
-      return sdkChain(() => Promise.resolve(server[fn](arg))).then((res) => {
+      return sdkChain(() => Promise.resolve(server[fn](arg)), fn).then((res) => {
         sdkGameEnded = true; // 离房即停止帧同步，防止后续重复 endGame
         api.reset();
         return res;
@@ -703,14 +978,23 @@ function createLockstep() {
       return {
         accessInfo, selfClientId, hostClientId, mySeat, gameStart,
         frameStart, svrFrameIndex, currFrameIndex, activeRound, receivedFrames,
-        lockStepError, serverStarted, startErrCode, startCallCount,
+        lockStepError, serverStarted, startErrCode, startCallCount, startSkipCount,
         sdkGameEnded, sessionRebuildCount, startRetryCount, isLogout,
+        sdkTimeoutCount, broadcastRecvCount,
+        bindFailures: bindFailures.slice(), startFailText, startAccepted, alreadyStarted,
+        bindErrors: bindErrors.slice(), reboundCount,
+        uploadOkCount, uploadFailCount, uploadErrText,
+        frameChannelBroken, uploadConsecutiveFail,
+        noFrameRecoverCount, noFrameErrText, isLogout, isDisconnect,
         memberCount: ((roomInfo && (roomInfo.memberList || roomInfo.members)) || []).length
       };
     },
 
     reset() {
       stopStartWatchdog();
+      clearNoFrameRecover();
+      uploadConsecutiveFail = 0;
+      frameChannelBroken = false; // 新房间重新判定（也可能是 SDK 脏状态，重建后能恢复）
       startRetryCount = 0;
       lastHealRound = 0;
       frames.length = 0;
@@ -726,7 +1010,10 @@ function createLockstep() {
       receivedFrames = 0;
       serverStarted = false;
       startErrCode = 0;
+      startAccepted = false;
+      alreadyStarted = false;
       startCallCount = 0;
+      startSkipCount = 0;
       reconnecting = false;
       isDisconnect = false;
       isLogout = false;

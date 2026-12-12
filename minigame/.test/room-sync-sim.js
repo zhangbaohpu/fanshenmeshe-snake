@@ -201,25 +201,48 @@ const roomFn = sandbox.exports.main;
   ok(/function toggleReady/.test(main) && /isAllReady\(\)/.test(main),
     '官方准备机制：两端 ready 后房主才能开始');
   ok(/app\.lockstep\.broadcastStart\(round\)/.test(main),
-    '房主广播 START（带回合号），两端各自立刻 startGame');
-  // 决定性：startPercent=0 下房主一人 startGame 即下帧。开帧必须排在广播之前，
-  // 且广播 fire-and-forget（不能 await），否则广播卡住=>房主不开帧=>两端都不动。
-  const hostOpenIdx = main.indexOf('startFramesForRound(round);', main.indexOf('async function roomStart'));
-  const hostBcastIdx = main.indexOf('broadcastStart(round)', main.indexOf('async function roomStart'));
-  ok(hostOpenIdx > 0 && hostBcastIdx > 0 && hostOpenIdx < hostBcastIdx,
-    '房主开帧排在 START 广播之前（房主点开始立即动，不被广播阻塞）');
+    '房主广播 START（带回合号），两端各自在 onBroadcast 里 startGame');
+  // 对称开局（对齐官方 demo）：房主点击开始后【只广播】，不自己抢跑 startGame；
+  // 两端都在 onBroadcast 里各自开帧。上一版「房主立刻 startGame + 再广播」两端路径
+  // 不一致，真机上房主那次调用可能发不出去（本地 calls:1 但服务端没开局），
+  // 表现正是「队友动、房主不动」。
+  const rsIdx = main.indexOf('async function roomStart');
+  const rsEnd = main.indexOf('async function startCoop', rsIdx);
+  const roomStartSrc = main.slice(rsIdx, rsEnd > 0 ? rsEnd : rsIdx + 4000);
+  ok(!/startFramesForRound\(round\)/.test(roomStartSrc),
+    '房主 roomStart 内不再直接抢跑开帧（两端对称，都走 onBroadcast）');
+  ok(/armHostSelfStart\(round\)/.test(main) && /HOST_SELF_START_MS/.test(main),
+    '广播未回环/丢失时房主有限兜底自行开帧一次');
   ok(/Promise\.resolve\(app\.lockstep\.broadcastStart\(round\)\)\.catch/.test(main),
-    'START 广播 fire-and-forget：广播失败也不影响房主开帧');
+    'START 广播 fire-and-forget：广播失败也不阻塞房主');
+  ok(/stopRoomPolling\(\)/.test(main) &&
+    /if \(app\.screen !== 'room'\) \{ stopRoomPolling\(\); return; \}/.test(main),
+    '开局后停止房间轮询（getRoomInfo 不再与帧同步 SDK 抢通道）');
   ok(/startFramesForRound\(round\)/.test(main) && /msg !== 'START'/.test(main),
     '收到 START 立即开帧，不 await 云函数往返');
   ok(/requireLockstep/.test(main), '双人入口有帧同步守卫');
+  // 真机实测：登录报 open fail: _code:1,_msg:Host not found (authoritative)
+  // 属于瞬时 DNS/网络问题，绝不能「一次失败就永久卡死」，必须可重试。
+  ok(/async function ensureLockstep/.test(main) && /await ensureLockstep\(\)/.test(main),
+    '建房/加房入口走 ensureLockstep：帧同步未登录时按需重试登录');
+  ok(/app\.lockstep\.login\(\)/.test(main) && /帧同步登录重试/.test(main),
+    '登录失败会重试（最多 3 次，间隔递增），不再是启动时一次定生死');
+  ok(/host not found/i.test(main) && /网络解析失败/.test(main),
+    'DNS 类错误翻译成用户可读提示，不再直接甩 SDK 原文');
+  ok(!/鸿蒙\/低版本微信/.test(main), '不再把帧同步不可用归因于鸿蒙（官方已支持）');
   ok(/uploadControl\(Lockstep\.CTRL\.RESET\)/.test(main) && /uploadControl\(code\)/.test(main),
     '房主暂停/继续/重置走控制帧，两端同帧生效');
   ok(/app\.myRole !== 'host'/.test(main), 'main 对队友拦截开始/暂停/重置');
   ok(/function leaveRoom/.test(main) && /app\.lockstep\.leaveRoom\(role\)/.test(main),
     '房主和队友都能退出房间');
-  ok(!/transport/.test(main), 'main 已完全移除降级 transport 开关');
-  ok(!/coop_online_legacy/.test(main), 'main 不再注册降级模式');
+  // 通道策略已按真机结论调整：鸿蒙的微信帧同步帧引擎不存在（uploadFrame 必抛
+  // undefined），「鸿蒙 + 安卓」永远联不上，因此重新引入一条与平台无关的云端定帧中转
+  // （js/net/cloudSync.js + cloudfunctions/sync），由房间成员平台决定整房走哪条。
+  // 但绝不能退回早期的「本地预测 + 云函数事件仲裁」降级模式 —— 那会破坏确定性。
+  ok(/require\('\.\/net\/cloudSync'\)/.test(main) && /function useTransport/.test(main),
+    'main 按房间成员平台在帧同步与云端定帧中转之间切换（两端必须同一条通道）');
+  ok(/isOhosPlatform/.test(main), '按平台判定通道（鸿蒙 => 云端定帧中转）');
+  ok(!/coop_online_legacy/.test(main), 'main 不再注册早期的降级模式');
 
   console.log('[5] 每次创建都是新房间 + 组队榜');
   currentOpenid = 'host-openid';

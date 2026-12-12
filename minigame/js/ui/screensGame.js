@@ -143,19 +143,103 @@ function renderNetDiag(app, W, padY) {
   // 组合定位：call1 srv0 heal0=开局无帧待补发；heal>0 calls>1=已温和补发（不断连）；
   // srv1 recv0=服务端开了局但本机收不到帧；recv>0 step0=帧到了逻辑没走。
   const line1 = 'NET rdy:' + rdy + ' call:' + call + ' srv:' + srv +
-    ' err:' + errc + ' calls:' + calls + ' heal:' + heal;
-  const line2 = '    frame:' + fs + ' recv:' + rf + ' step:' + step + ' mem:' + mc;
+    ' err:' + errc + ' calls:' + calls + ' heal:' + heal +
+    ' acc:' + (ls ? (ls.startAccepted ? '1' : '0') : '-');
+  // bc=收到的房间广播数（房主自己发的 START 是否回环）/ to=SDK 队列调用超时次数
+  const bc = ls ? (ls.broadcastRecvCount || 0) : '-';
+  const to = ls ? (ls.sdkTimeoutCount || 0) : '-';
+  // bind=监听注册失败的 API 数（平台能力缺失的直接证据）。
+  // 真机鸿蒙房主 bc:0/srv:0/recv:0 但 mem:2 —— 房间服务通、下行事件全灭，
+  // 若 bind>0 就是「某个 onXxx 缺失导致后面全部没绑上」。
+  const bindFail = ls && ls.bindFailures ? ls.bindFailures.length : 0;
+  // 平台标识：鸿蒙(ohos) 上 onSyncFrame/onGameStart 可能根本不存在，
+  // 截图一眼能看出是哪台手机，避免把平台限制误判成开局逻辑问题。
+  let plat = '?';
+  try {
+    if (typeof wx !== 'undefined' && typeof wx.getDeviceInfo === 'function') {
+      const di = wx.getDeviceInfo() || {};
+      plat = di.platform || (di.system && /HarmonyOS/i.test(di.system) ? 'ohos' : '?') || '?';
+    }
+  } catch (e) {}
+  const line2 = '    frame:' + fs + ' recv:' + rf + ' step:' + step + ' mem:' + mc +
+    ' bc:' + bc + ' to:' + to + ' bind:' + bindFail + ' ' + plat +
+    ' tr:' + (ls && ls.transport === 'cloud' ? 'cloud' : 'ls');
   D.mono(line1, W / 2, padY + 176, { size: 8, color: C.muted, align: 'center' });
-  D.mono(line2, W / 2, padY + 188, { size: 8, color: C.muted, align: 'center' });
+  D.mono(line2, W / 2, padY + 188, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
+  // 上行诊断：up=上传成功/失败次数（失败=服务端会判定本机离线并停止推帧）；
+  // lg/dc=是否已被登出/断线（帧通道掉了但房间信息仍能读到，正是 recv 恒 0 的形态）。
+  const upOk = ls ? (ls.uploadOkCount || 0) : 0;
+  const upFail = ls ? (ls.uploadFailCount || 0) : 0;
+  const lg = ls ? (ls.isLogout ? '1' : '0') : '-';
+  const dc = ls ? (ls.isDisconnect ? '1' : '0') : '-';
+  const line3 = '    up:' + upOk + '/' + upFail + ' lg:' + lg + ' dc:' + dc +
+    ' rc:' + (ls ? (ls.noFrameRecoverCount || 0) : '-') +
+    ' brk:' + (ls ? (ls.frameChannelBroken ? '1' : '0') : '-');
+  D.mono(line3, W / 2, padY + 200,
+    { size: 8, color: (upFail || lg === '1' || dc === '1') ? C.magenta : C.muted, align: 'center' });
+  // 云端定帧中转专属：to=云端当前帧 / lat=轮询往返 / pf=轮询失败次数
+  // fps=实测收帧速率（掉到 2 以下说明云函数或网络吃紧）/ in=输入延迟帧数 /
+  // fst=点开始到收到定帧基准的毫秒数（>1500 说明云函数冷启动没被预热挡住）
+  if (ls && ls.transport === 'cloud') {
+    const line4 = '    cloud to:' + (ls.pulledFrame === undefined ? '-' : ls.pulledFrame) +
+      ' lat:' + (ls.latencyMs || 0) + 'ms pf:' + (ls.pollFailCount || 0) +
+      ' tick:' + (ls.frameMs || 0) + ' fps:' + (ls.framesPerSec || 0) +
+      ' in:' + (ls.inputDelay || 0) + ' fst:' + (ls.firstFrameMs || 0);
+    D.mono(line4, W / 2, padY + 212,
+      { size: 8, color: (ls.pollFailCount || 0) > 0 ? C.magenta : C.muted, align: 'center' });
+    const line5 = '    probe:' + (ls.probeCount || 0) +
+      ' begin:' + (ls.beginOkCount || 0) + '/' + (ls.beginFailCount || 0) +
+      ' pend:' + (ls.pendingCount || 0) + ' rnd:' + (ls.roundChangedCount || 0) +
+      ((ls.lastProbeErr || ls.lastBeginErr) ? ' err:' + (ls.lastProbeErr || ls.lastBeginErr) : '');
+    D.mono(line5, W / 2, padY + 224,
+      { size: 8, color: (ls.beginFailCount || ls.lastProbeErr) ? C.magenta : C.muted, align: 'center' });
+  }
   const sdkErr = (ls && ls.lockStepError) || '';
-  if (sdkErr) {
-    // SDK 内部错误（如 stopLockStep:fail）直接画出来：这是「一端不动 + 重建报错」
-    // 的直接证据，真机截图即可确认，不再靠猜。
-    D.mono('SDK ERR: ' + sdkErr.slice(0, 34), W / 2, padY + 200,
+  // startGame 被 reject 的原始原因（业务码 err 为 0 时唯一可看的线索）
+  const startFail = (ls && ls.startFailText) || '';
+  // 绑定失败的具体 API 名 + 抛错原文 —— 决定性证据：
+  // onSyncFrame:throw 说明 API 存在但注册被拒（可能在 login/进房后重绑成功）；
+  // onSyncFrame:missing 才是平台真的没有帧下行通道。
+  const bindNames = (ls && ls.bindErrors && ls.bindErrors.length)
+    ? ls.bindErrors.join(' | ')
+    : ((ls && ls.bindFailures && ls.bindFailures.length) ? ls.bindFailures.join(' ') : '');
+  const rebound = ls ? (ls.reboundCount || 0) : 0;
+  const upErr = (ls && ls.uploadErrText) || '';
+  const rcErr = (ls && ls.noFrameErrText) || '';
+  let y = padY + (ls && ls.transport === 'cloud' ? 236 : 212);
+  if (bindNames) {
+    D.mono('BIND FAIL: ' + bindNames.slice(0, 58), W / 2, y,
       { size: 8, color: C.magenta, align: 'center' });
+    y += 12;
+  }
+  if (rebound) {
+    D.mono('REBIND OK: ' + rebound + '（login/进房/开局后补绑成功）', W / 2, y,
+      { size: 8, color: C.green, align: 'center' });
+    y += 12;
+  }
+  if (upErr) {
+    D.mono('UPLOAD FAIL: ' + upErr.slice(0, 46), W / 2, y,
+      { size: 8, color: C.magenta, align: 'center' });
+    y += 12;
+  }
+  if (rcErr) {
+    D.mono('RECONNECT FAIL: ' + rcErr.slice(0, 42), W / 2, y,
+      { size: 8, color: C.magenta, align: 'center' });
+    y += 12;
+  }
+  if (sdkErr) {
+    // SDK 内部错误（如 stopLockStep:fail / bind:xxx）直接画出来：这是「一端不动」
+    // 的直接证据，真机截图即可确认，不再靠猜。
+    D.mono('SDK ERR: ' + sdkErr.slice(0, 40), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
+    y += 12;
+  }
+  if (startFail) {
+    D.mono('START FAIL: ' + startFail.slice(0, 40), W / 2, y,
+      { size: 8, color: C.magenta, align: 'center' });
+    y += 12;
   }
   D.mono(running ? '● 对局推进中' : '○ 对局未推进（若长时间不动请把本行截图发给开发者）',
-    W / 2, padY + (sdkErr ? 212 : 200), { size: 8, color: running ? C.green : C.amber, align: 'center' });
+    W / 2, y, { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
 function dpadBtn(id, label, x, y, s, dx, dy, accent) {

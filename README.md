@@ -23,26 +23,30 @@
 
 ---
 
-## 二、联网双人架构（微信官方帧同步）
+## 二、联网双人架构（双通道：微信帧同步 / 云端定帧中转）
 
-**实时对战走微信官方帧同步服务**（`wx.getGameServerManager` / `GameServerManager`），不是云函数轮询：
+**实时对战优先走微信官方帧同步服务**（`wx.getGameServerManager` / `GameServerManager`）；**鸿蒙等帧引擎不可用的平台自动整房切到「云端定帧中转」**（`js/net/cloudSync.js` + `cloudfunctions/sync`），两条通道对上层暴露完全相同的接口，玩法代码一行不用改。
 
 - 网络只传**方向输入**（每帧 `{p, a}`）和**房主控制帧**（`{p:0,id,e:'CTRL',c}`），不搬蛇的位置、词池、分数
 - 两端用**相同 seed**（`房间短码#回合`）+ **相同确定性逻辑**推进，状态天然一致
 - 开局按**微信官方 demo 的顺序**：两端各自点「准备」→ 房主看到双方 ready 后点开始 → 广播 `START`（payload 带 `round`，整体透传给对端）→ 两端**立即各自** `startGame()` 收帧
-- **开局帧驱动（房主点开始就要动的根因）**：建房 `startPercent:0`，官方语义是**只要有一个人调用 `startGame` 服务端就下帧**——房主自己调一次即可，不必等队友。房主 `roomStart` 里 `startFramesForRound()`（真正开帧）**排在 START 广播之前**，广播走 fire-and-forget（`Promise.resolve(...).catch`），杜绝真机上 `broadcastInRoom` 延迟/失败时房主开不了帧导致两端都不动。队友收到 START 或轮询兜底（`startRemoteCoop`）也各自开帧，均无云函数往返前置。开局后每秒上传心跳帧维持帧节奏；收到帧超缓冲阈值才 `frameStart=true`，主循环持续消费帧驱动确定性逻辑
+- **对称开局（对齐官方 demo，队友动房主动的根因）**：房主点击开始后**只广播 `START`，不自己抢跑 `startGame`**；两端都在 `onBroadcast` 里各自 `startGame()`。上一版让房主「立刻自己 startGame + 再广播」，两端路径不一致：真机上房主那次调用可能发不出去（本地 `calls:1` 但服务端没开局），队友收广播正常开帧 → 正好是「队友动、房主不动」。现在房主顺序为：本地起局 → `stopRoomPolling()` → 武装 1.5s 自开兜底 → fire-and-forget 广播；收到自己的广播回环即取消兜底并正常开帧，广播丢失/未回环时 1.5s 后房主自行开帧一次。队友收到 START 或轮询兜底（`startRemoteCoop`）也各自开帧，均无云函数往返前置。开局后每秒上传心跳帧维持帧节奏；收到帧超缓冲阈值才 `frameStart=true`，主循环持续消费帧驱动确定性逻辑
+- **开局即停房间轮询 + SDK 队列超时保护**：房间页 600ms 的 `getRoomInfo()` 轮询在进入对局后立即 `stopRoomPolling()`，不再与帧同步 SDK 抢通道（队友丢广播的兜底靠「还在房间页时」的轮询）。`sdkChain` 每个调用套 8s 超时（`withTimeout`）：真机上个别 SDK 调用既不 resolve 也不 reject，会把整条串行队列饿死（表现就是「本地 calls:1 但 startGame 实际没发出去」），超时后放行队列并抛错让上层回滚 + 走兜底。另加两条对称开局保护：① 收到帧即视为服务端已开局（`gameStart=true` + 起心跳），对端先开帧时本机也能正常上传输入；② `startGame()` 在服务端已在下帧（`serverStarted || frameStart`）时**跳过 SDK 调用**，避免重复调用返回错误码把已正常的会话回滚成一端不动。诊断条新增 `bc:`=收到的广播数（验证自己发的 START 是否回环）、`to:`=SDK 队列超时次数
 - **准备状态同步**：唯一来源是帧同步房间成员 `memberList.isReady`（官方 `updateReadyStatus` 写入）。`getRoomInfo()` 返回 `{data:{roomInfo}}` 需正确解包；成员按 `role=1 房主 / role=0 队友` 归一为固定顺序，本机 `myReady` 按 `clientId` 判定，避免两端顺序不同导致串位。房间页 600ms 主动回拉 `getRoomInfo()`，不依赖 `onRoomInfoChange` 回调是否及时触发；点准备后延迟 400ms 回拉，防止读到未生效的旧状态
 - **房间生命周期串行 + 幂等 stop（结束/重建不报错的根因）**：`endGame`→`leaveRoom`→`createRoom` 必须经过串行队列 `sdkChain`，上一个 Promise 落地后才发起下一个。微信 SDK 底层 UDP 引擎在 `endGame` 时内部执行 `stopLockStep`，同一实例 **stop 两次** 会触发 `stopLockStep:fail undefined` → 单例变脏 → 重建房间直接抛 `Cannot read properties of undefined (reading 'stopLockStep')`。双重 stop 的真正来源：服务端 `onGameEnd` 已 stop 一次，业务层 `onGameOver`/离房又各调一次。修复三处：① `endGame` 用 `sdkGameEnded` 标志做幂等，服务端已结束或离房后不再重复 stop；② `leaveRoom` 移除额外 `endGame`（对齐官方 demo，离房只调 `ownerLeaveRoom`/`memberLeaveRoom`）；③ `createRoom` 若命中脏状态错误，自动 `logout`→`login` 重建游戏服务会话并重试一次（依据官方「重连需重新 login」），用户全程无感，不必手动重启小游戏。仍失败才提示重启。错误写入 `getState().lockStepError` 并显示在游戏内诊断条
 - **开局看门狗：温和补发，绝不 logout（队友动房主动的根因）**：真机诊断房主端 `calls:1 err:0 srv:0 recv:0 heal:2`——两端都成功调用 startGame，但房主端一帧没收到、看门狗触发 2 次。根因是上一版看门狗超时后执行 `logout`→`login` 重建会话，而 **微信 SDK 的 `logout` 会把本机踢出帧同步房间**：队友先收到帧解除自己的看门狗、连接完好继续跑；房主端却被 logout 断开，再也收不到帧——正好表现成「队友动、房主不动」。修复：① 看门狗超时后只【温和补发】一次 `startGame`（清本地标志绕过幂等，直接重调 `server.startGame()`；`startPercent=0` 下幂等安全），**绝不 logout/login、保持房间与 UDP 连接原样**；② 超时从 3s 延长到 6s，给真机 UDP 首帧留足时间；③ 会话重建 `rebuildSession`（logout→login）只保留给 `createRoom` 命中 stopLockStep 脏状态的场景（那时还没进房间）；④ 官方要求 `onLogout` 后重新 `login`，收到 `onLogout` 立即重连，`doReconnect` 在无 accessInfo 时也 login。诊断条 `heal:`=补发次数、`calls:`=startGame 实际调用次数（heal 涨但 calls 不变=补发被挡）
 - **权限**：发起人（房主）独占开始/暂停/继续/重置；队友只控自己的蛇。双方都可退出房间。控制帧校验 `p=0` 且 `id=房主 clientId`，队友伪造无效
+- **云端定帧中转（鸿蒙/安卓混合房间的唯一可行通道）**：`room` 云函数按双方上报平台判定 —— 任一端是 `ohos` 则整房 `transport=cloud`，两端都切到 `cloudSync`。服务端权威定帧：`帧号 = floor((serverNow - startAt) / 100ms)`，动作帧号一律服务端分配（`to + delay`，`delay` 只能是 1~3，**1 是安全下限**），客户端只消费「服务端已走过的帧」，没有动作的帧本地补空帧 —— 与帧同步同等严格的两端一致
+- **开局卡好几秒 / 房主一直不动 / 手感延迟（云端通道三条根因与修法）**：① **冷启动**压在房主点开始那一发 `begin` 上（真机 1~3s，负载高更久）——改为进房间就每 400ms 打 `sync.probe` 预热，顺带把「房主已开局」告诉队友；② 旧实现 `startPolling()` 排在 `begin` 之后，begin 慢/返回 `ok:false` 时本机**一帧都不收**（画面永久不动）——改为开帧先跑轮询、begin 并行且失败自动重试；③ 旧实现固定 100ms `setInterval` + 在途丢弃，120ms 往返下只有 ~3.5 次/秒 ——改为「上一次落地就发下一次」的连续轮询（~8 次/秒），并把方向/控制帧**挂在下一次 poll 请求上**（`action:'poll'`）省掉一次独立 push 往返、`delay` 降到 1 帧。实测（`tools/latency-probe.js`，RTT 120ms）：房主首帧 2.4s→0.25s、队友首帧 2.6s→0.75s、消费帧率 4.2→9.7 fps、输入生效 ~550ms→~350ms
+- **云端通道的健壮性**：回合号以服务端为准（不一致时清空帧状态 + `roundChanged` 让 main 用服务端回合号重建对局，旧实现静默不推进=本机永久不动）；结算页重新武装 probe（否则「再来一局」队友卡在结算页）；对新版客户端 + 旧版 `sync` 云函数做协议协商（`unknown_action` 自动退回 `push`+`pull`，灰度期间不会彻底不能玩）
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
 - 断线自动重连，靠 `maxFrameId` 补帧追平
 
-云函数 `room` 只做四件事：建/加房、把 `accessInfo` 绑定到 5 位短码、分配回合号、维护组队榜组信息（`groupKey`）。
+云函数 `room` 只做四件事：建/加房、把 `accessInfo` 绑定到 5 位短码、分配回合号、维护组队榜组信息（`groupKey`）；云端定帧通道由 `sync` 云函数提供 `probe / begin / poll / push / pull / end`，只搬方向码与帧号，同样不搬蛇/词池/分数。
 
-> 支持的设备：安卓 / iOS 微信。**鸿蒙（ohos）不支持 LockStep**，此类环境首页/单人正常玩，双人入口会明确提示不可用。
+> 支持的设备：安卓 / iOS 用微信帧同步（UDP，最实时）。**鸿蒙（ohos）帧引擎不存在**（`uploadFrame` 必抛 `Cannot read properties of undefined`，官方 reconnect 也救不回），房间内只要有一台鸿蒙，整房自动走云端定帧中转 —— 可玩，但延迟本质是「云函数往返 + 100ms 定帧」，手感不如帧同步。
 
 ### 帧同步相关文件
 
@@ -50,9 +54,12 @@
 |---|---|
 | `game.json` → `lockStepOptions` | `gameTick:33` / `heartBeatTick:2000` / `offlineTimeLength:10000` / `UDPReliabilityStrategy:3`（与官方 demo 一致） |
 | `js/net/lockstep.js` | 官方 GameServerManager 封装：login/createRoom/joinRoom/startGame/收帧/上传/断线重连 |
+| `js/net/cloudSync.js` | 云端定帧中转客户端：probe 预热/开局通告、连续轮询、动作随 poll 上行、回合号以服务端为准 |
+| `cloudfunctions/sync/index.js` | 定帧中转云函数：服务端权威帧号、probe、poll 合并上行、日志裁剪 |
+| `tools/latency-probe.js` | 开局时延/帧率/输入延迟探针（内存云库 + 人为网络延迟，跑一遍就知道改前改后差多少） |
 | `js/core/prng.js` | 种子伪随机（mulberry32），两端同序列 |
 | `js/modes/coopOnline.js` | 确定性玩法：`onFrame` 消费两端输入，固定顺序推进，同种子还原全部状态 |
-| `cloudfunctions/room/index.js` | 房间管理 + accessInfo 映射 + 回合分配 + 组队组信息 |
+| `cloudfunctions/room/index.js` | 房间管理 + accessInfo 映射 + 回合分配 + 组队组信息 + 联机通道判定 |
 
 ---
 
@@ -118,9 +125,9 @@ minigame/
 │   ├── ui/                       Canvas 绘制与各类屏幕
 │   └── data/wordBank.js        离线兜底词库
 ├── openDataContext/index.js      微信官方好友榜（独立域）
-├── cloudfunctions/               12 个云函数
+├── cloudfunctions/               13 个云函数（含定帧中转 sync）
 ├── assets/audio/                 BGM 与音效
-└── .test/                        27 套回归测试
+└── .test/                        28 套回归测试
 ```
 
 ---
@@ -129,19 +136,20 @@ minigame/
 
 ```bash
 cd minigame
-for f in .test/*.js; do node "$f" || break; done
+for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || break; done
 ```
 
-27 套测试，重点：
+28 套测试（`_` 开头的是手动探针，不进回归），重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
-- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言（57 项）
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译（72 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
-- `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建（46 项）
+- `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建、SDK 队列超时放行、对端先开帧可上传输入、广播计数、服务端已在下帧时跳过重复 startGame、监听逐个独立绑定（单个 API 缺失不连累其他）、startGame reject 留痕、already started 不回滚（服务端已开局不算失败）、缺 onSyncFrame 时抑制补发、登录/进房/开局/心跳四时机重绑失败监听（鸿蒙 onSyncFrame:throw 救回）、uploadFrame 抛错/reject 留痕、零帧时官方 reconnect 兜底、连续 3 次 SDK 内部 undefined 上传失败判定帧通道不可用（103 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
-- `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖（22 项）
+- `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖 / 授权按钮常驻不重建（一次点击）/ 建房 needUserInfo:false（29 项）
+- `cloud-sync-sim.js` — 云端定帧通道：probe 预热/开局通告 / poll 合并上行 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 失败也继续轮询）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 旧版云函数协议协商 / 两端确定性一致（72 项）
 
 ---
 

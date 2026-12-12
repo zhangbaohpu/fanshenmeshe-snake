@@ -102,12 +102,12 @@ vm.runInContext(gpSrc, gpSandbox, { filename: 'getMyProfile/index.js' });
   await up3.trySilent();
   ok(up3.getProfile().nickName === '真实昵称', 'trySilent 不覆盖已恢复的真实昵称');
 
-  // 用户主动重新授权可覆盖：requestAuth 的 onTap 回调把新资料写入并 notify('auth')
+  // 用户主动重新授权可覆盖：onTap 回调把新资料写入并 notify('auth')
   const authSandbox = {
     module: { exports: {} }, exports: {}, console,
     wx: {
       createUserInfoButton(opts) {
-        const btn = { onTap(cb) { btn._cb = cb; }, show() {}, hide() {}, destroy() {}, _cb: null };
+        const btn = { onTap(cb) { btn._cb = cb; }, show() {}, hide() {}, destroy() {}, _cb: null, style: opts.style };
         return btn;
       }
     }
@@ -120,9 +120,11 @@ vm.runInContext(gpSrc, gpSandbox, { filename: 'getMyProfile/index.js' });
   up4.setChangeListener((p, source) => sources.push({ name: p.nickName, source }));
   // 用可控按钮捕获 onTap 回调，模拟用户点击授权
   let tapCb = null;
-  authSandbox.wx.createUserInfoButton = () => ({
-    onTap(cb) { tapCb = cb; }, show() {}, hide() {}, destroy() {}
-  });
+  let createCount = 0;
+  authSandbox.wx.createUserInfoButton = () => {
+    createCount++;
+    return { onTap(cb) { tapCb = cb; }, show() {}, hide() {}, destroy() {} };
+  };
   // requestAuth 的 Promise 在 onTap 时才 resolve，先发起不等待
   up4.requestAuth({}).then((p) => { sources.push({ name: p && p.nickName, source: 'resolved' }); });
   ok(typeof tapCb === 'function', 'requestAuth 注册了 onTap 授权回调');
@@ -131,12 +133,32 @@ vm.runInContext(gpSrc, gpSandbox, { filename: 'getMyProfile/index.js' });
   ok(up4.getProfile().nickName === '新昵称', '主动授权覆盖了云端恢复的旧昵称');
   ok(sources.some((s) => s.source === 'auth'), '主动授权触发 auth 通知（上层据此回写云端）');
 
+  // ---------- [2b] 一次点击即授权：按钮常驻，不因点击而重复创建 ----------
+  ok(up4.isButtonAvailable() === true, '授权后按钮仍常驻（未被销毁）');
+  const before = createCount;
+  up4.ensureButton({ left: 1, top: 2, width: 3, height: 4 });
+  up4.ensureButton({ left: 5, top: 6, width: 7, height: 8 });
+  ok(createCount === before, 'ensureButton 重复调用不重建按钮（避免打断点击 / 二次点击）');
+  // 已恢复资料时再点一次仍是一次覆盖授权
+  const firstCb = tapCb;
+  up4.ensureButton({});
+  ok(tapCb === firstCb, 'onTap 回调保持不变，第二次点击无需重新注册');
+
+  // ---------- [2c] 帧同步建房不要求微信侧授权（删小程序后授权记录会清空） ----------
+  const lockSrc = fs.readFileSync(path.join(ROOT, 'js/net/lockstep.js'), 'utf8');
+  const createIdx = lockSrc.indexOf('server.createRoom({');
+  const createBlock = lockSrc.slice(createIdx, createIdx + 700);
+  ok(createIdx > 0 && /needUserInfo:\s*false/.test(createBlock),
+    'createRoom 用 needUserInfo:false —— 删小程序后微信侧授权已清空，true 会直接报需要 userprofile');
+  ok(!/needUserInfo:\s*true/.test(lockSrc), '源码中不再出现 needUserInfo:true');
+
   // ---------- [3] 主流程：云端恢复调用点存在 ----------
   const mainSrc = fs.readFileSync(path.join(ROOT, 'js/main.js'), 'utf8');
   ok(/UserProfile\.restoreProfile\(/.test(mainSrc), 'main.js 启动时调用 restoreProfile');
   ok(/source === 'auth' \|\| source === 'silent'/.test(mainSrc), '仅主动/静默授权才回写云端');
-  ok(/if \(UserProfile\.isButtonAvailable\(\)\).*更新头像昵称/.test(mainSrc),
-    '已有资料时点右上角仍触发更新授权');
+  ok(/ensureAuthButton\(\);/.test(mainSrc), 'main.js 启动即建好常驻授权按钮（一次点击完成授权）');
+  ok(/UserProfile\.showButton\(name === 'home'\)/.test(mainSrc), '切页时按页面显隐常驻按钮');
+  ok(!/请点击右上角的按钮更新头像昵称/.test(mainSrc), '不再提示「请点右上角按钮」（那正是二次点击的来源）');
 
   const scrSrc = fs.readFileSync(path.join(ROOT, 'js/ui/screens.js'), 'utf8');
   const userBadge = scrSrc.slice(scrSrc.indexOf('function renderUserBadge'), scrSrc.indexOf('function userBoxRect'));

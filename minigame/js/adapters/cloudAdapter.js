@@ -54,7 +54,8 @@ function createCloudAdapter() {
     async getMyProfile() {
       const res = await call('getMyProfile');
       return res && res.profile ? res.profile : {
-        best: 0, totalGames: 0, totalScore: 0, totalWords: 0, firstPlayAt: 0, lastPlayAt: 0
+        best: 0, totalGames: 0, totalScore: 0, totalWords: 0, firstPlayAt: 0, lastPlayAt: 0,
+        nickName: '', avatarUrl: ''
       };
     },
 
@@ -106,10 +107,14 @@ function createCloudAdapter() {
       // 帧同步房间凭证 + 难度绑定到短码，队友 join 时取回
       if (lock && lock.accessInfo) data.accessInfo = lock.accessInfo;
       if (lock && lock.difficulty) data.difficulty = lock.difficulty;
+      // 平台标识：服务端据此决定房间走帧同步还是云端定帧中转（鸿蒙帧同步不可用）
+      if (lock && lock.platform) data.platform = lock.platform;
       return call('room', data);
     },
-    async joinRoom(code, profile) {
-      return call('room', { action: 'join', code, profile: profile || {} });
+    async joinRoom(code, profile, platform) {
+      const data = { action: 'join', code, profile: profile || {} };
+      if (platform) data.platform = platform;
+      return call('room', data);
     },
     // 数据库 watch 权限不可靠时的兜底：经云函数读取房间状态
     async getRoom(code) {

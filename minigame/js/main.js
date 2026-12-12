@@ -20,6 +20,7 @@ const Particles = require('./systems/particles');
 const Audio = require('./systems/audio');
 const RoomKeypad = require('./ui/roomKeypad');
 const Lockstep = require('./net/lockstep');
+const CloudSync = require('./net/cloudSync');
 
 const D = require('./ui/draw');
 const S = require('./ui/screens');
@@ -62,9 +63,14 @@ const app = {
   cloudLastSyncOk: null,
   cloudLastSyncError: '',
   openDataReady: false,
-  lockstep: null,          // 帧同步核心层实例（双人联机唯一通道）
-  lockstepReady: false,    // 是否已登录帧同步服务
-  lockstepError: ''
+  lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
+  lockstepReady: false,    // 当前传输是否就绪
+  lockstepError: '',
+  // 双通道：lockstep = 微信官方帧同步（安卓/iOS）；cloud = 云端定帧中转（鸿蒙等帧同步不可用的平台）。
+  // 房间维度二选一，两端必须一致 —— 由房间成员平台决定（任一端鸿蒙 => 整房走 cloud）。
+  transports: { lockstep: null, cloud: null },
+  transport: 'lockstep',
+  lockstepLoggedIn: false
 };
 
 let lastTs = 0;
@@ -76,6 +82,28 @@ let lastRoomRound = null;
 let lastRoomState = null;
 let initializedRound = 0;   // 已本地初始化到哪一回合（防 watch/轮询重复重置）
 let activeFrameRound = 0;   // 已 startGame 的回合（START 广播幂等）
+// 对称开局兜底：房主只广播 START，正常情况下自己也会收到这条广播并在 onBroadcast 里
+// startGame（官方 demo 行为）。若广播未回环/丢失，1.5s 后房主自行开帧一次，
+// 保证房主不会因为「等自己的广播」而永远不动。
+let hostSelfStartTimer = null;
+const HOST_SELF_START_MS = (typeof globalThis !== 'undefined' && globalThis.__HOST_SELF_START_MS__) || 1500;
+
+function clearHostSelfStart() {
+  if (hostSelfStartTimer) { clearTimeout(hostSelfStartTimer); hostSelfStartTimer = null; }
+}
+
+function armHostSelfStart(round) {
+  clearHostSelfStart();
+  hostSelfStartTimer = setTimeout(() => {
+    hostSelfStartTimer = null;
+    if (!app.lockstep || !round) return;
+    if (activeFrameRound === round) return; // 已在 onBroadcast 里正常开帧
+    const st = app.lockstep.getState();
+    if (st && (st.gameStart || st.receivedFrames > 0)) return; // 服务端已在下帧
+    console.warn('[main] START 广播未回环，房主有限兜底自行开帧 round=' + round);
+    startFramesForRound(round);
+  }, HOST_SELF_START_MS);
+}
 
 // ---------- 启动 ----------
 let started = false;
@@ -95,7 +123,17 @@ async function start() {
     if (!p) return;
     if (source === 'auth' || source === 'silent') uploadProfile(p);
     if (source === 'auth' || source === 'cloud-restore') syncMyRoomProfile();
+    // 授权按钮常驻后，用户点击直接由原生按钮承接，不再经过 authorizeUser，
+    // 所以主动授权的反馈（问候/榜单刷新）统一放在这里。
+    if (source === 'auth') {
+      toast('你好，' + (p.nickName || ''));
+      refreshRankOnly();
+    }
   });
+  // 授权按钮常驻：启动就建好并盖在右上角徽章上，用户点一次即完成授权。
+  // 旧实现是「点热区才建按钮 -> 再点按钮才授权」，导致每次授权都要点两次。
+  ensureAuthButton();
+  UserProfile.showButton(app.screen === 'home'); // 启动在 boot 页，先隐藏
   // trySilent 内部已 notify('silent') 触发上报，这里不再重复写云端
   UserProfile.trySilent();
 
@@ -144,25 +182,65 @@ async function start() {
 }
 
 /**
- * 初始化微信官方帧同步服务（双人联机唯一通道）。
- * 单人模式不依赖它；帧同步不可用时仅双人入口会提示，首页/单人正常玩。
+ * 初始化联机传输层。
+ * - lockstep：微信官方帧同步（安卓/iOS 可用）
+ * - cloud：云端定帧中转（鸿蒙等帧同步不可用的平台用它兜底，接口完全一致）
+ * 单人模式都不依赖；具体用哪条由「房间成员平台」决定（见 useTransport）。
  */
 async function initLockstep() {
   const ls = Lockstep.createLockstep();
-  app.lockstep = ls;
-  if (!ls.init()) {
-    app.lockstepError = '当前环境不支持微信帧同步，双人联机不可用（鸿蒙/低版本微信）';
+  app.transports.lockstep = ls;
+  const lsOk = ls.init();
+
+  // 云端定帧中转：只要云开发可用就能用，与平台无关
+  const cs = CloudSync.createCloudSync({
+    call: (name, data) => (app.cloud && app.cloud.call ? app.cloud.call(name, data) : Promise.reject(new Error('云开发不可用')))
+  });
+  app.transports.cloud = cs;
+  const csOk = cs.init();
+
+  if (!lsOk && !csOk) {
+    app.lockstepError = '当前环境不支持联机（帧同步与云端通道都不可用）';
     console.warn('[main]', app.lockstepError);
     return;
   }
+
+  bindTransportEvents(ls);
+  bindTransportEvents(cs);
+
+  // 默认先用帧同步；鸿蒙等平台在进房间时切到云端通道
+  useTransport(lsOk ? 'lockstep' : 'cloud');
+
+  if (lsOk) {
+    try {
+      await ls.login();
+      app.lockstepLoggedIn = true;
+      if (app.transport === 'lockstep') app.lockstepReady = true;
+      console.log('[main] 帧同步服务已登录');
+    } catch (e) {
+      app.lockstepError = (e && (e.errMsg || e.message)) || String(e);
+      console.warn('[main] 帧同步登录失败', e);
+    }
+  }
+}
+
+/** 两条传输层的事件订阅完全一致（接口面对齐），统一在这里挂 */
+function bindTransportEvents(t) {
+  if (!t || typeof t.on !== 'function') return;
   // 帧同步房间人数变化 -> 判定 seat、驱动队友开局
-  ls.on('roomInfo', onLockRoomInfo);
-  ls.on('broadcast', onLockBroadcast);
-  ls.on('disconnect', () => toast('连接中断，正在重连…'));
-  ls.on('reconnecting', () => toast('正在重连对局…'));
-  ls.on('reconnected', () => toast('已重新连接'));
-  ls.on('reconnectFail', () => toast('重连失败，请检查网络'));
-  ls.on('startFail', (info) => {
+  t.on('roomInfo', onLockRoomInfo);
+  t.on('broadcast', onLockBroadcast);
+  t.on('disconnect', () => toast('连接中断，正在重连…'));
+  t.on('reconnecting', () => toast('正在重连对局…'));
+  t.on('reconnected', () => toast('已重新连接'));
+  t.on('reconnectFail', () => toast('重连失败，请检查网络'));
+  // 帧通道整体不可用（鸿蒙实测：uploadFrame 抛 "Cannot read properties of undefined"，
+  // 即 SDK 内部 lockstep 引擎不存在）。此时等帧永远等不到，必须给用户明确结论。
+  t.on('frameChannelBroken', (d) => {
+    app.lockstepError = 'frameChannelBroken:' + ((d && d.err) || '');
+    toast('当前设备的微信帧同步不可用，双人联机无法进行（请换安卓/iOS 手机）');
+  });
+  t.on('startFail', (info) => {
     // 带上 SDK 返回的业务码（如 4014 房间状态异常），真机可直接看到卡在哪。
     const code = (typeof info === 'string' && info.indexOf('errCode=') >= 0)
       ? info.slice(info.indexOf('errCode=')) : '';
@@ -170,7 +248,7 @@ async function initLockstep() {
   });
   // SDK 内部帧同步错误（如 stopLockStep:fail）：这类错误一旦出现，底层 UDP 通道
   // 往往已脏，必须让用户知道，而不是静默进入「一端不动」的死局。
-  ls.on('lockStepError', (msg) => {
+  t.on('lockStepError', (msg) => {
     app.lockstepError = String(msg || '帧同步通道异常');
     console.warn('[main] lockStepError', app.lockstepError);
     if (/stoplockstep|undefined|fail/i.test(app.lockstepError)) {
@@ -179,34 +257,141 @@ async function initLockstep() {
   });
   // SDK 单例脏状态已由 SDK 层 logout→login 自动重建会话并从新建房成功：
   // 用户全程无感，这里只清掉错误标记，不再提示「请退出小游戏重进」。
-  ls.on('sessionRebuilt', () => {
+  t.on('sessionRebuilt', () => {
     app.lockstepError = '';
     console.log('[main] 帧同步会话已自动重建，房间重建成功');
   });
   // 开局看门狗：房主点开始后服务端首帧来得慢，SDK 层【温和补发一次 startGame】
   // （绝不 logout，logout 会把本机踢出帧同步房间、正是"队友动房主动"的根因）。
   // 给用户一个轻提示说明正在补发，避免误以为卡死而反复点开始。
-  ls.on('startSelfHeal', (d) => {
+  t.on('startSelfHeal', (d) => {
     console.warn('[main] 开局补发 ' + ((d && d.attempt) || '?') + ' round=' + ((d && d.round) || '?'));
     toast('正在同步对局，请稍候…');
   });
-  ls.on('startStalled', () => {
+  t.on('startStalled', () => {
     toast('连接不稳定，请退出房间重新进入');
   });
-  try {
-    await ls.login();
-    app.lockstepReady = true;
-    console.log('[main] 帧同步服务已登录');
-  } catch (e) {
-    app.lockstepError = (e && (e.errMsg || e.message)) || String(e);
-    console.warn('[main] 帧同步登录失败', e);
-  }
+  // SDK 队列调用超时（既不 resolve 也不 reject）：队列已放行，上层会回滚并走兜底。
+  // 真机上这是「本地 calls:1 但服务端没开局」的重要证据，必须留痕。
+  t.on('sdkTimeout', (d) => {
+    app.lockstepError = 'sdk_timeout:' + ((d && d.label) || 'sdk');
+    console.warn('[main] SDK 调用超时', d && d.label, '累计', d && d.count);
+    if (d && d.label === 'startGame') toast('帧同步启动超时，正在重试…');
+  });
+  // 云端定帧通道专属：探测到房主已开局（probe 返回 started）。
+  // 这是队友「点开始后要好几秒才动」的修复点 —— 不再等 600ms 的房间轮询。
+  t.on('roundStarted', (d) => {
+    const round = Number(d && d.round) || 0;
+    if (!round || !app.netMode || app.myRole !== 'guest' || !app.roomCode) return;
+    if (app.screen !== 'room' && app.screen !== 'result' && app.screen !== 'roundCloud' &&
+        app.screen !== 'game') return;
+    // 已经打到这一回合（或更晚）就不再重开：结算页上的旧回合通告必须忽略，
+    // 否则「一局结束」会被拉回棋盘重开同一局。
+    if (app.screen !== 'room' && lastRoomRound && round <= lastRoomRound) return;
+    console.log('[main] probe：房主已开局 round=' + round + ' seat=' + app.mySeat);
+    startRemoteCoop(round);
+  });
+  // 云端定帧通道专属：服务端回合号与本机不一致（旧实现会静默停止推进 => 本机永久不动）。
+  // 以服务端为准重新起局，两端 seed 才会一致。
+  t.on('roundChanged', (d) => {
+    const round = Number(d && d.round) || 0;
+    if (!round || !app.netMode) return;
+    console.warn('[main] 云端回合号修正为 ' + round + '（seat=' + app.mySeat + '）');
+    adoptServerRound(round);
+  });
 }
 
-/** 双人联机入口守卫：帧同步未就绪时明确拦截，避免进入后无法开局 */
-function requireLockstep() {
+/** 本机平台标识（鸿蒙为 ohos/harmony） */
+function myPlatform() {
+  try {
+    if (typeof wx !== 'undefined' && typeof wx.getDeviceInfo === 'function') {
+      const di = wx.getDeviceInfo() || {};
+      if (di.platform) return String(di.platform).toLowerCase();
+      if (di.system && /harmony/i.test(di.system)) return 'ohos';
+    }
+  } catch (e) {}
+  return '';
+}
+function isOhosPlatform(p) { return /ohos|harmony/.test(String(p || '')); }
+
+/** 切换当前生效的传输层（两条通道接口一致，业务代码只认 app.lockstep） */
+function useTransport(name) {
+  const t = app.transports && app.transports[name];
+  if (!t) return false;
+  app.transport = name;
+  app.lockstep = t;
+  app.lockstepReady = (name === 'cloud') ? true : !!app.lockstepLoggedIn;
+  console.log('[main] 联机通道切换为 ' + name);
+  return true;
+}
+
+/** 帧同步登录失败原因 -> 用户可读提示 */
+function lockstepErrorText(raw) {
+  const msg = String(raw || '');
+  // 真机实测：open fail: _code:1,_msg:Host not found (authoritative)
+  // = DNS 解析不到微信联机服务器，常见于网络切换/代理/弱网，不是代码问题。
+  if (/host not found|_code:1|dns/i.test(msg)) {
+    return '联机服务器连不上（网络解析失败），请检查网络后重试';
+  }
+  if (/timeout|超时/i.test(msg)) return '联机服务器连接超时，请检查网络后重试';
+  if (/network|网络/i.test(msg)) return '网络异常，联机服务器连不上';
+  return msg || '双人联机需要微信帧同步';
+}
+
+/**
+ * 双人联机入口守卫：帧同步未就绪时先【重试登录】，仍失败才拦截。
+ *
+ * 关键：登录失败往往是瞬时的（DNS 解析失败、网络切换、弱网），旧实现只在启动时
+ * 登录一次，失败后 lockstepReady 永远为 false —— 用户必须杀掉小游戏重进才能再试。
+ * 现在进入双人流程时按需重新 login，最多重试 3 次（间隔递增）。
+ */
+async function ensureLockstep() {
+  // 云端定帧中转不需要登录帧同步服务，只要云开发可用即可
+  if (app.transport === 'cloud') {
+    if (app.transports.cloud && app.transports.cloud.isInited()) return true;
+    toast('云开发未开启，联网双人暂不可用');
+    return false;
+  }
   if (app.lockstepReady && app.lockstep) return true;
-  toast(app.lockstepError || '双人联机需要微信帧同步，请升级微信或使用安卓/iOS');
+  if (!app.lockstep || !app.lockstep.isInited()) {
+    toast(app.lockstepError || '双人联机需要微信帧同步');
+    return false;
+  }
+  const delays = [0, 800, 1600];
+  let lastErr = '';
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i]) await new Promise((r) => setTimeout(r, delays[i]));
+    try {
+      await app.lockstep.login();
+      app.lockstepReady = true;
+      app.lockstepLoggedIn = true;
+      app.lockstepError = '';
+      console.log('[main] 帧同步服务登录成功（重试第 ' + (i + 1) + ' 次）');
+      return true;
+    } catch (e) {
+      lastErr = (e && (e.errMsg || e.message)) || String(e);
+      console.warn('[main] 帧同步登录重试 ' + (i + 1) + ' 失败', e);
+    }
+  }
+  // 帧同步登录始终失败（DNS/网络/平台）：有云端定帧中转就自动降级，鸿蒙也能联机
+  if (app.transports.cloud && app.transports.cloud.isInited()) {
+    console.warn('[main] 帧同步不可用，降级到云端定帧中转：' + lastErr);
+    useTransport('cloud');
+    return true;
+  }
+  app.lockstepError = lastErr;
+  toast(lockstepErrorText(lastErr));
+  return false;
+}
+
+/**
+ * 双人联机入口守卫（同步版）：传输层未就绪时明确拦截。
+ * 建房/加房入口请用 ensureLockstep()（带重试登录与自动降级），这里仅作兜底断言。
+ */
+function requireLockstep() {
+  if (app.transport === 'cloud' && app.transports.cloud && app.transports.cloud.isInited()) return true;
+  if (app.lockstepReady && app.lockstep) return true;
+  toast(lockstepErrorText(app.lockstepError));
   return false;
 }
 
@@ -241,6 +426,8 @@ function onLockRoomInfo(info) {
 async function onLockBroadcast(res) {
   const msg = res && res.msg;
   if (!msg || !app.lockstep || msg !== 'START') return;
+  // 收到 START（含房主自己广播的回环）→ 取消房主兜底定时器，走正常对称开帧
+  clearHostSelfStart();
 
   // 关键（对齐官方 demo onBroadcast -> startGame）：收到 START 必须【立刻】调用 startGame，
   // 不能 await 任何云函数往返。官方服务端要两端都各自 startGame 才下帧；
@@ -284,12 +471,22 @@ async function fetchRoomRound() {
 /** 两端在同一回合才打开帧通道；同回合重复 START 幂等 */
 function startFramesForRound(round) {
   if (!app.lockstep || !round) return;
+  clearHostSelfStart();
+  // 已开局：房间轮询（尤其 600ms 一次的 getRoomInfo）不再需要，停掉避免与帧同步 SDK 抢通道
+  stopRoomPolling();
   if (activeFrameRound === round && app.lockstep.getState().gameStart) return;
   activeFrameRound = round;
   app.lockstep.startGame(round).catch((e) => {
     console.warn('[main] startGame 失败', e);
     activeFrameRound = 0;
-    toast('帧同步启动失败，请双方重新准备后再开始');
+    // 平台缺帧下行通道（如鸿蒙无 onSyncFrame）：明确告诉用户是设备限制，别让用户反复重试
+    const st = app.lockstep.getState();
+    const bind = (st && st.bindFailures) || [];
+    if (bind.some((b) => /onSyncFrame/.test(b))) {
+      toast('当前设备不支持帧同步收帧，双人联机不可用（请换安卓/iOS）');
+    } else {
+      toast('帧同步启动失败，请双方重新准备后再开始');
+    }
   });
   console.log('[main] startGame round=' + round + ' seat=' + app.mySeat);
 }
@@ -752,6 +949,12 @@ function genRoomCode() {
 
 async function createRoom() {
   if (!app.cloud) { toast('云开发未开启，联网双人暂不可用；单人可正常玩'); return; }
+  const plat = myPlatform();
+  // 鸿蒙的微信帧同步帧引擎不存在（uploadFrame 必抛 undefined），本机直接走云端定帧中转；
+  // 其它平台先尝试帧同步，登录失败时 ensureLockstep 会自动降级到云端通道。
+  if (isOhosPlatform(plat)) useTransport('cloud');
+  // 帧同步未登录时先重试登录（登录失败多为瞬时网络/DNS 问题），避免一次失败永久卡死
+  if (!(await ensureLockstep())) return;
   // 先切页显示「正在创建全新房间」，云函数往返期间不卡在旧页面。
   // 每次都建新房间：绝不复用上一次的房间号。
   app.roomCreating = true;
@@ -770,18 +973,23 @@ async function createRoom() {
   app.memberReady = [false, false];
   app.mySeat = 0;
   app.hostClientId = 0;
-  if (!requireLockstep()) return;
   switchScreen('room');
   try {
-    // 先建帧同步房间，拿到 accessInfo 绑定到 5 位短码。
+    // 先建传输层房间，拿到 accessInfo 绑定到 5 位短码（云端定帧通道没有 accessInfo）。
     const lr = await app.lockstep.createRoom();
     app.mySeat = 0;
     app.hostClientId = lr.clientId || app.lockstep.getHostClientId();
     // 不自动 ready：双方需各自点「准备」，与官方 demo 一致
-    const lock = { accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0 };
+    const lock = {
+      accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0, platform: plat
+    };
     const res = await app.cloud.createRoom(undefined, myDisplayProfile() || {}, lock);
     app.roomCode = res && res.code ? res.code : genRoomCode();
-    app.lockstep.getRoomInfo(); // 拉取帧同步房间成员，初始化准备状态显示
+    // 云端通道需要绑定房间短码（帧号中转、准备状态都走它）
+    if (app.transport === 'cloud' && app.lockstep.bindRoom) {
+      app.lockstep.bindRoom(app.roomCode, true);
+    }
+    app.lockstep.getRoomInfo(); // 拉取房间成员，初始化准备状态显示
     app.roomProfiles.host = (res && res.hostProfile) || myDisplayProfile() || {};
     // 难度统一用房主云端记录（队友 join 时会拿到一致值）
     app.difficulty = (res && res.difficulty) || app.difficulty;
@@ -817,15 +1025,23 @@ async function joinRoom() {
   // 虚拟键盘打开时，「加入房间」按钮被遮罩屏蔽，正常不会走到这里；保险收起
   if (app.keypadOpen) closeKeypad();
   if (!app.cloud) { toast('云开发未开启，联网双人暂不可用'); return; }
-  if (!requireLockstep()) return;
+  const plat = myPlatform();
+  if (isOhosPlatform(plat)) useTransport('cloud');
+  if (!(await ensureLockstep())) return;
   const code = app.roomInput || '';
   if (code.length !== CFG.ROOM.codeLength) { toast('请输入 5 位房间号'); return; }
   try {
-    const res = await app.cloud.joinRoom(code, myDisplayProfile() || {});
+    const res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat);
     if (!res || !res.ok) {
       toast('加入失败：' + ((res && res.error) || '房间不存在'));
       return;
     }
+    // 通道必须两端一致：只要房主或本机有一方是鸿蒙（帧同步不可用），整房走云端定帧中转。
+    // 服务端 join 时也会按双方平台判定 transport，这里以服务端结论为准。
+    const wantCloud = res.transport === 'cloud' ||
+      isOhosPlatform(plat) || isOhosPlatform(res.hostPlatform);
+    if (wantCloud && app.transport !== 'cloud') useTransport('cloud');
+
     app.roomCode = code;
     app.myRole = 'guest';
     app.mySeat = 1;
@@ -838,9 +1054,15 @@ async function joinRoom() {
     };
     // 难度统一用房主的，保证两端确定性逻辑一致
     app.difficulty = (res && res.difficulty) || app.difficulty;
-    // 帧同步：用云端绑定的 accessInfo 加入同一个帧同步房间
-    if (!res.accessInfo) { toast('房间帧同步信息丢失，请让房主重建房间'); return; }
-    await app.lockstep.joinRoom(res.accessInfo);
+    if (app.transport === 'cloud') {
+      // 云端定帧中转：不需要 accessInfo，绑定房间短码即可
+      await app.lockstep.joinRoom();
+      if (app.lockstep.bindRoom) app.lockstep.bindRoom(code, false);
+    } else {
+      // 帧同步：用云端绑定的 accessInfo 加入同一个帧同步房间
+      if (!res.accessInfo) { toast('房间帧同步信息丢失，请让房主重建房间'); return; }
+      await app.lockstep.joinRoom(res.accessInfo);
+    }
     await app.lockstep.getRoomInfo(); // 拉取成员，判定 seat / 房主 clientId
     app.mySeat = app.lockstep.resolveSeat();
     app.hostClientId = app.lockstep.getHostClientId();
@@ -872,6 +1094,15 @@ let lastAppliedDirTs = 0;
 function applyRoomState(snap) {
   if (!snap) return;
   lastRoomState = snap;
+  // 队友可能晚于建房加入，且平台可能与房主不同：只要房间判定要走云端定帧中转，
+  // 房主这边也要跟着切（两端必须同一条通道）。只在房间页切换，避免对局中换通道。
+  const wantCloud = snap.transport === 'cloud' ||
+    isOhosPlatform(snap.hostPlatform) || isOhosPlatform(snap.guestPlatform) ||
+    isOhosPlatform(myPlatform());
+  if (wantCloud && app.transport !== 'cloud' && app.screen === 'room' && app.roomCode) {
+    useTransport('cloud');
+    if (app.lockstep.bindRoom) app.lockstep.bindRoom(app.roomCode, app.myRole === 'host');
+  }
   app.roomProfiles = {
     host: snap.hostProfile || {},
     guest: snap.guestProfile || {}
@@ -901,6 +1132,20 @@ async function startRemoteCoop(round) {
   startFramesForRound(round);
 }
 
+/**
+ * 服务端回合号与本机不同时，按服务端回合号重新起局（两端 seed 必须一致）。
+ * 云端定帧通道的传输层会先清空帧状态再抛 roundChanged，这里负责把 plugin 也重建成
+ * 同一个回合 —— 只清帧不重建 plugin 会让两端词池/摆位 seed 不同，直接分叉。
+ */
+async function adoptServerRound(round) {
+  if (!round || !app.netMode || !app.roomCode) return;
+  if (app.screen !== 'room' && app.screen !== 'game' &&
+      app.screen !== 'result' && app.screen !== 'roundCloud') return;
+  lastRoomRound = round;
+  await ensureCoopRound(round, app.myRole === 'host');
+  startFramesForRound(round);
+}
+
 /** 经云函数拉房间状态（不依赖客户端数据库读/watch 权限） */
 async function pollRoom(code) {
   if (!app.cloud || !code || roomPollingBusy) return;
@@ -922,6 +1167,9 @@ function startRoomPolling(code) {
   pollRoom(code); // 云函数房间短码状态：队友刚加入时房主要尽快拿到成员数
   roomPollTimer = setInterval(() => {
     if (!app.roomCode || app.roomCode !== code) { stopRoomPolling(); return; }
+    // 已进入对局：轮询（尤其 getRoomInfo）会与帧同步 SDK 抢通道，必须停掉。
+    // 队友若丢了 START 广播，靠的是「还在房间页时」的这套轮询兜底，开局后不再需要。
+    if (app.screen !== 'room') { stopRoomPolling(); return; }
     refreshLockRoomReady();
     pollRoom(code);
   }, 600);
@@ -951,6 +1199,16 @@ async function roomStart() {
   // 官方开局顺序：两端 ready -> 房主 cloud 分回合 -> 本地起局 -> 广播 START
   // -> 两端收到 START 后各自 startGame（只传 msg，不塞自定义字段）。
   if (app.myRole !== 'host') { toast('只有房主可以开始游戏'); return; }
+  // 开局前按房间成员平台最后判定一次通道：队友可能是后加入的鸿蒙机，
+  // 此时整房必须走云端定帧中转（帧同步在鸿蒙上根本收发不了帧）。
+  const snap = lastRoomState || {};
+  const wantCloud = snap.transport === 'cloud' ||
+    isOhosPlatform(snap.hostPlatform) || isOhosPlatform(snap.guestPlatform) ||
+    isOhosPlatform(myPlatform());
+  if (wantCloud && app.transport !== 'cloud') {
+    useTransport('cloud');
+    if (app.lockstep.bindRoom) app.lockstep.bindRoom(app.roomCode, true);
+  }
   if (!requireLockstep()) return;
   if (!app.peerId) {
     await pollRoom(app.roomCode);
@@ -975,8 +1233,13 @@ async function roomStart() {
         } else if (r) {
           round = r.round || round;
           lastRoomState = Object.assign({}, lastRoomState || {}, {
-            groupKey: r.groupKey, members: r.members, round
+            groupKey: r.groupKey, members: r.members, round, transport: r.transport
           });
+          // 服务端在开局时按双方平台判定的通道为准（双保险）
+          if (r.transport === 'cloud' && app.transport !== 'cloud') {
+            useTransport('cloud');
+            if (app.lockstep.bindRoom) app.lockstep.bindRoom(app.roomCode, true);
+          }
         }
       } catch (e) {
         // 云端记录失败不影响开局：seed 用本地回合号，两端从广播取同一个值即可。
@@ -984,19 +1247,25 @@ async function roomStart() {
       }
     }
 
-    // ===== 决定性修复：房主点开始就立刻开帧 =====
-    // 建房 startPercent=0 —— 官方语义是「只要有一个人调用 startGame 服务端就下帧」。
-    // 所以房主自己调一次 startGame 就够了，不用等队友，更不能被 START 广播挡住。
-    // 旧代码把 startFramesForRound 排在 `await broadcastStart()` 后面：真机上
-    // broadcastInRoom 的 Promise 一旦延迟或 reject，房主这行永远执行不到 =>
-    // 没人 startGame => 服务端不下帧 => 两端都不动。改为先开帧、广播 fire-and-forget。
+    // ===== 对称开局（对齐官方 demo）：房主只广播 START，两端各自 startGame =====
+    // 官方 demo 的开局路径是完全对称的：房主点击开始后只 broadcastInRoom(START)，
+    // 两端都在 onBroadcast 里各自调用 startGame()。上一版让房主「立刻自己 startGame
+    // + 再广播」，两端路径不一致：真机上房主这次调用可能排在房间轮询/SDK 队列后面
+    // 发不出去（本地 calls:1 但服务端没开局），而队友收到广播后正常开帧 ——
+    // 正是「队友动、房主不动」的形态。现在房主不再抢跑：
+    //   1) 本地起局（无网络等待）；
+    //   2) 停掉房间轮询，别再和帧同步抢 SDK 通道；
+    //   3) 广播 START，两端在 onBroadcast 里对称开帧；
+    //   4) 广播未回环/丢失时，1.5s 后房主有限兜底自行开帧一次。
     await ensureCoopRound(round, true);   // 仅本地起局（无网络等待）
-    startFramesForRound(round);           // 房主立即 startGame —— 此时服务端马上开始下帧
+    stopRoomPolling();
+    armHostSelfStart(round);
     Promise.resolve(app.lockstep.broadcastStart(round)).catch((e) => {
-      // 广播失败只影响队友及时起局（队友还有 600ms 轮询兜底），绝不影响房主开帧。
-      console.warn('[main] START 广播失败（房主已开帧，不受影响）', e);
+      // 广播失败只影响队友及时起局（队友还有 600ms 轮询兜底），房主有 1.5s 自开兜底。
+      console.warn('[main] START 广播失败（房主有本地兜底）', e);
     });
-    console.log('[main] 房主已开帧并广播 START round=' + round + ' seat=' + app.mySeat);
+    console.log('[main] 房主已广播 START（等待两端在 onBroadcast 对称开帧）round=' + round +
+      ' seat=' + app.mySeat);
     toast('对局开始');
   } catch (e) {
     toast('开始失败：' + (e.errMsg || e.message || ''));
@@ -1020,11 +1289,14 @@ async function startCoop(asHost, startOnly) {
     startOnly: !!startOnly
   });
 
-  // 帧同步：把每个网络帧的输入交给确定性 plugin 推进逻辑。
+  // 把每个网络帧的输入交给确定性 plugin 推进逻辑。
   // 只注册一次（每次 startCoop 覆盖上一次引用，不会重复叠加）。
   app.lockstep.setLogicHandler((actionList, frameId) => {
     if (!app.plugin || typeof app.plugin.onFrame !== 'function') return;
-    app.plugin.onFrame(actionList, 34); // gameTick=33ms，逻辑帧步长用 34 对齐
+    // 帧时长取当前传输层的权威值：帧同步 gameTick=33ms（用 34 对齐），
+    // 云端定帧中转默认 100ms —— 逻辑步长由 plugin 内部 tickMs 决定，两端一致即可。
+    const fm = (app.lockstep.getState && app.lockstep.getState().frameMs) || 34;
+    app.plugin.onFrame(actionList, fm);
     app.state = app.plugin.getState();
   });
 }
@@ -1032,6 +1304,7 @@ async function startCoop(asHost, startOnly) {
 function leaveRoom() {
   if (roomWatcher) { try { roomWatcher.close(); } catch (e) {} roomWatcher = null; }
   stopRoomPolling();
+  clearHostSelfStart();
   activeFrameRound = 0;
   initializedRound = 0;
   coopStartingPromise = null;
@@ -1268,18 +1541,32 @@ function switchScreen(name) {
   app.screen = name;
   // 离开大厅时收起虚拟键盘（房间号输入只在 lobby 用）
   if (name !== 'lobby') app.keypadOpen = false;
-  // 原生授权按钮是独立层，不在 Canvas 里，必须跟着页面显隐
-  if (UserProfile.isButtonAvailable()) UserProfile.showButton(name === 'home');
+  // 原生授权按钮是独立层，不在 Canvas 里，必须跟着页面显隐。
+  // 按钮常驻：每次切页重新对齐位置（分辨率/旋转可能变化），再按页面决定显隐。
+  ensureAuthButton();
+  UserProfile.showButton(name === 'home');
 }
 
 /**
- * 触发头像昵称授权：必须在用户点击手势中调用 wx.createUserInfoButton，
- * 且按钮覆盖在首页「授权头像」热区上（设备像素坐标）。
+ * 触发头像昵称授权。
+ *
+ * 授权按钮现在是**常驻**的（启动时 ensureAuthButton 建好，覆盖在右上角徽章上），
+ * 用户点一下徽章就直接落在原生按钮上 => 一次点击完成授权。
+ * 这里的 canvas 热区只是兜底：按钮不可用时再尝试创建一次。
  */
+function ensureAuthButton() {
+  const box = S.userBoxRect();
+  const rect = D.hitToScreenRect(box.x, box.y, box.w, box.h);
+  UserProfile.ensureButton({
+    left: rect.x, top: rect.y, width: rect.w, height: rect.h,
+    lineHeight: rect.h
+  });
+}
+
 function authorizeUser() {
-  // 允许重复授权：已从云端恢复/已授权时，用户点右上角仍可重新授权覆盖资料。
-  // 原生授权按钮已经可见时，提示用户点它完成覆盖，避免重复创建。
-  if (UserProfile.isButtonAvailable()) { toast('请点击右上角的按钮更新头像昵称'); return; }
+  // 按钮常驻时，用户点击已经由原生按钮承接，这里不会走到；
+  // 走到说明按钮创建失败或被销毁，补建一次并等待结果。
+  if (UserProfile.isButtonAvailable()) return;
   const box = S.userBoxRect();
   const rect = D.hitToScreenRect(box.x, box.y, box.w, box.h);
   UserProfile.requestAuth({
