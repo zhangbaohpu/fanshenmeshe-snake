@@ -192,22 +192,36 @@ async function start() {
   // 帧同步服务：登录后即可建/加帧同步房间（双人联机唯一通道）。
   await initLockstep();
 
-  enableShare();
-  if (inviteCode) inviteToRoom(inviteCode, 'launch');
+  if (inviteCode) {
+    inviteToRoom(inviteCode, 'launch');
+  } else if (isShareScene(launchScene())) {
+    // 从分享卡片进来但没带房间号：多半是用了微信右上角「转发」（小游戏的系统转发
+    // 无法携带 query），或房主没点「邀请好友加入」。明确提示，别让玩家干等。
+    toast('这个分享卡片没带房间号，请让房主点「邀请好友加入」重新分享');
+    console.warn('[main] 从分享卡片进入但没有 room 参数 scene=' + launchScene());
+  }
 
   lastTs = 0;
   requestAnimationFrame(loop);
 }
 
-/** 打开右上角「转发」菜单（小游戏里主动分享走 wx.shareAppMessage） */
-function enableShare() {
-  if (typeof wx === 'undefined') return;
+/**
+ * 启动场景值：1007/1008/1044 都是「分享卡片进入」。
+ * 小游戏的系统「转发」无法携带 query，所以从卡片进来却拿不到 room 时，
+ * 基本可以断定不是用我们的「邀请好友加入」按钮分享的。
+ */
+function launchScene() {
   try {
-    if (typeof wx.showShareMenu === 'function') {
-      wx.showShareMenu({ withShareTicket: false, menus: ['shareAppMessage'] });
+    if (typeof wx !== 'undefined' && typeof wx.getLaunchOptionsSync === 'function') {
+      return Number((wx.getLaunchOptionsSync() || {}).scene) || 0;
     }
-  } catch (e) { console.warn('[main] showShareMenu 失败', e); }
+  } catch (e) {}
+  return 0;
 }
+function isShareScene(scene) {
+  return scene === 1007 || scene === 1008 || scene === 1044 || scene === 1073 || scene === 1074;
+}
+
 
 /**
  * 解析分享卡片带进来的房间号（query.room=ABCDE）。
@@ -270,6 +284,9 @@ function registerShowInvite() {
     wx.onShow((res) => {
       const c = parseRoomQuery(res && res.query);
       if (c) inviteToRoom(c, 'show');
+      else if (isShareScene(Number(res && res.scene) || 0)) {
+        toast('这个分享卡片没带房间号，请让房主点「邀请好友加入」重新分享');
+      }
     });
   } catch (e) {}
 }
@@ -298,7 +315,7 @@ function inviteToRoom(code, from) {
   toast('好友邀请你加入房间 ' + code);
   console.log('[main] 收到房间邀请 room=' + code + ' from=' + from);
   // 让大厅先渲染出新填的房号，再自动加入；失败自动重试一次（真机云函数偶发抖动）
-  setTimeout(() => { autoJoinInvite(code); }, 500);
+  setTimeout(() => { autoJoinInvite(code); }, 200);
 }
 
 /** 邀请自动加入：最多尝试 2 次，状态写进 app.inviteState 供大厅显示 */

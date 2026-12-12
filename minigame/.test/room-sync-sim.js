@@ -294,7 +294,10 @@ const roomFn = sandbox.exports.main;
   ok(/app\.screen === 'game' && !app\.netMode/.test(main),
     '单人局进行中收到邀请不打断，只记下房号（回大厅可加入）');
   ok(/D\.button\('roomInvite'/.test(screens), '房间页渲染「邀请好友加入」按钮');
-  ok(/showShareMenu/.test(main), '开启右上角转发菜单');
+  // 小游戏的系统「转发」菜单不能携带 query，开了反而会分享出没有房间号的卡片
+  ok(!/showShareMenu/.test(main), '不启用系统转发菜单（它带不了房间号），只走「邀请好友加入」按钮');
+  ok(/function isShareScene/.test(main) && /这个分享卡片没带房间号/.test(main),
+    '从分享卡片进入但没带房间号时给出明确提示');
 
   console.log('[11] 结算兜底：事件丢了也要能进结算页（再来两局不进结算的回归）');
   ok(/function settleRound/.test(main) && /app\.roundSettled/.test(main),
