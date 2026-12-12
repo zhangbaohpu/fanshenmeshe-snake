@@ -85,12 +85,13 @@ ok(sa.foods.length === 3, '两端都维持 3 个词');
 console.log('[4] 禁止 180 度掉头（两端一致）');
 const C = createCoopOnline();
 C.init(Object.assign({ seat: 0 }, cfg));
-// host 初始向右(4)，先广播向下(2)生效，再广播向左(3)（相对当前 down 不是掉头）
-C.onFrame([JSON.stringify({ p: 0, a: 2 })], 34);
-// 直接广播向右的反方向：从 down(2) 掉头到 up(1) 应被忽略
+// 反向判定基准是「已生效方向」pl.dir（不是待生效的 nextDir）：
+// 先让「向下」真正走一步生效，再广播「向上」——这才是对当前行进方向的掉头。
+C.onFrame([JSON.stringify({ p: 0, a: 2 })], 200);
 const beforeDir = C.getState().players[0].dir;
+ok(beforeDir.x === 0 && beforeDir.y === 1, '向下已生效');
+// 直接广播向上：从 down(2) 掉头到 up(1) 应被忽略
 C.onFrame([JSON.stringify({ p: 0, a: 1 })], 34);
-// 步进后 dir 才会更新；检查 nextDir 未变成掉头方向（通过后续位置判断）
 C.onFrame([], 200);
 const afterDir = C.getState().players[0].dir;
 ok(!(afterDir.x === 0 && afterDir.y === -1), '掉头方向被忽略，未反向');

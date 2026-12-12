@@ -134,6 +134,8 @@ function createCloudSync(opts) {
   let pulling = false;
   let pushing = false;
   let pushInFlightCount = 0;
+  let pushFailed = false;
+  let pushRetryTimer = null;
 
   let clockOffset = null;   // serverNow - clientNow（诊断/对齐用）
   let bestRtt = Infinity;
@@ -287,24 +289,50 @@ function createCloudSync(opts) {
     pendingActions = [];
     pushing = true;
     pushInFlightCount = actions.length;
+    pushFailed = false;
     Promise.resolve(call('sync', { action: 'push', code, round: activeRound, delay: inputDelay, actions }))
       .then((res) => {
         if (res && res.ok) { uploadOkCount += actions.length; return; }
+        pushFailed = true;
         uploadFailCount += actions.length;
         uploadErrText = String((res && res.error) || 'push_failed').slice(0, 60);
-        // 被拒的动作丢掉（方向类动作过期即无意义，重发只会打到更晚的帧）
+        requeueForRetry(actions);
       })
       .catch((e) => {
+        pushFailed = true;
         uploadFailCount += actions.length;
         uploadErrText = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
         console.warn('[cloudSync] push 失败', e);
+        requeueForRetry(actions);
       })
       .then(() => {
         pushing = false;
         pushInFlightCount = 0;
         if (!gameStart || ended) return;
-        if (pendingActions.length) flushPush();  // 在途期间新产生的手势，立刻再发
+        if (!pendingActions.length) return;
+        // 失败后不要立刻猛冲，隔一小会儿再试一次；成功则立刻发下一批
+        if (pushFailed) schedulePushRetry(); else flushPush();
       });
+  }
+
+  /**
+   * 失败重试：每条动作只重试一次（避免网络持续异常时无限打云函数）。
+   * 方向丢失的代价很直观 —— 玩家点了没转、一头撞上墙。
+   */
+  function requeueForRetry(list) {
+    const keep = [];
+    list.forEach((a) => {
+      if (!a.__retried) { a.__retried = true; keep.push(a); }
+    });
+    if (keep.length) pendingActions = keep.concat(pendingActions).slice(0, MAX_PENDING);
+  }
+
+  function schedulePushRetry() {
+    if (pushRetryTimer) return;
+    pushRetryTimer = T.setTimeout(() => {
+      pushRetryTimer = null;
+      flushPush();
+    }, 150);
   }
 
   function queueAction(action) {
@@ -737,6 +765,9 @@ function createCloudSync(opts) {
       stopProbe();
       clearBeginRetry();
       clearStartWait();
+      if (pushRetryTimer) { T.clearTimeout(pushRetryTimer); pushRetryTimer = null; }
+      pendingActions = [];
+      pushInFlightCount = 0;
       if (was && code) {
         Promise.resolve(call('sync', { action: 'end', code })).catch(() => {});
       }
@@ -760,6 +791,8 @@ function createCloudSync(opts) {
       pendingActions = [];
       pushing = false;
       pushInFlightCount = 0;
+      pushFailed = false;
+      if (pushRetryTimer) { T.clearTimeout(pushRetryTimer); pushRetryTimer = null; }
       code = '';
       isHost = false;
       selfClientId = 0;

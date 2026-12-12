@@ -152,6 +152,11 @@ function createCoopOnline() {
   function stepPlayer(seat) {
     const pl = players[seat];
     if (!pl || !pl.alive) return false;
+    // 兜底：绝不允许「反向掉头」。方向校验在 onFrame 里已做过（相对已生效方向），
+    // 这里再挡一次 —— 反向会让蛇头直接钻进自己身体，表现得就像「点了转向却撞墙」。
+    if (pl.nextDir.x === -pl.dir.x && pl.nextDir.y === -pl.dir.y) {
+      pl.nextDir = { x: pl.dir.x, y: pl.dir.y };
+    }
     const head = { x: pl.snake[0].x + pl.nextDir.x, y: pl.snake[0].y + pl.nextDir.y };
     pl.dir = pl.nextDir;
 
@@ -185,6 +190,11 @@ function createCoopOnline() {
     const pl = players[seat];
     if (pl) { pl.alive = false; pl.snake = []; }
     if (!endReason) endReason = reason;
+    // 淘汰事件：两端都会执行到这里（确定性），mine 用来区分「我死了」还是「队友死了」，
+    // 上层据此给「观战中 / 队友已淘汰」的提示。只在一方首次死亡时通知。
+    if (pl) {
+      bus.emit('onEliminated', { seat, mine: seat === mySeat, reason });
+    }
     return true;
   }
 
@@ -277,10 +287,14 @@ function createCoopOnline() {
       if (!input || typeof input.x !== 'number' || typeof input.y !== 'number') return;
       const pl = players[mySeat];
       if (!pl || !pl.alive) return;
-      // 禁止 180 度掉头（与单人一致）：用 nextDir 而非 dir，
-      // 因为两次步进之间可能连收多个方向，必须相对最新待生效方向判断
-      if (input.x === -pl.nextDir.x && input.y === -pl.nextDir.y) return;
+      // 反向判定必须相对【已经生效的方向】pl.dir，不能相对【待生效方向】pl.nextDir：
+      // 同一个逻辑步（200ms）里连点两次时，nextDir 只是中间态 ——
+      // 用它判定会把合法转向挡掉，又会放过真正的 180° 掉头，
+      // 表现就是「点了转向反而撞墙/撞自己」。
+      if (input.x === -pl.dir.x && input.y === -pl.dir.y) return;
+      // 与当前待生效方向相同：不必重复上报
       if (input.x === pl.nextDir.x && input.y === pl.nextDir.y) return;
+      // 注意：与 pl.dir 相同是合法的 —— 表示「取消刚才那次待转」，需要上报给对端
       myPendingDir = { x: input.x, y: input.y };
     },
 
@@ -324,8 +338,10 @@ function createCoopOnline() {
         const d = DIR_LIST[code];
         const pl = players[seat];
         if (!pl || !pl.alive) return;
-        // 防掉头：相对最新待生效方向判断，两端用相同 nextDir 判定，结果一致
-        if (d.x === -pl.nextDir.x && d.y === -pl.nextDir.y) return;
+        // 与 onInput 同一套规则：反向相对【已生效方向】判定，两端用同一状态，结果一致。
+        // 旧实现相对 nextDir 判定 → 同一逻辑步里「下」之后再来「左」会被放过，
+        // 实际生效时就是从「右」直接拐「左」= 180° 掉头，蛇头撞进自己身体。
+        if (d.x === -pl.dir.x && d.y === -pl.dir.y) return;
         pl.nextDir = { x: d.x, y: d.y };
       });
 

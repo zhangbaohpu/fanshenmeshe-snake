@@ -77,6 +77,31 @@ function renderGame(app) {
   const boardY = app.netMode ? 160 : 122;
   RB.drawBoard(st, app.particles, { x: (W - 320) / 2, y: boardY });
 
+  // 联机：一方淘汰 = 旁观，不进结算；只有两人都淘汰才结算（确定性逻辑层保证）
+  const spectating = !!(app.netMode && st.started && !st.over && st.myAlive === false);
+  const peerDead = !!(app.netMode && st.started && !st.over && st.otherAlive === false && st.myAlive);
+  if (peerDead) {
+    D.panel(W / 2 - 92, boardY + 8, 184, 26, {
+      fill: 'rgba(251,191,36,.16)', stroke: 'rgba(251,191,36,.6)', cut: 4
+    });
+    D.mono('队友已淘汰 · 你独自继续', W / 2, boardY + 25,
+      { size: 9, color: C.amber, align: 'center' });
+  }
+  if (spectating) {
+    const c = ctx();
+    c.fillStyle = 'rgba(4,6,14,.55)';
+    c.fillRect((W - 320) / 2, boardY, 320, 320);
+    D.panel(W / 2 - 104, boardY + 116, 208, 88, {
+      fill: 'rgba(13,20,36,.96)', stroke: 'rgba(148,163,184,.5)', highlight: false
+    });
+    D.text('SPECTATING', W / 2, boardY + 150,
+      { size: 22, weight: '800', color: N.white, align: 'center', glow: C.muted, blur: 12 });
+    D.mono('你已淘汰 · 观战中', W / 2, boardY + 172,
+      { size: 10, color: C.muted, align: 'center', letterSpacing: 1 });
+    D.mono('等队友也淘汰后才会结算', W / 2, boardY + 190,
+      { size: 9, color: C.amber, align: 'center' });
+  }
+
   // 暂停遮罩
   if (st.paused) {
     const c = ctx();
@@ -95,15 +120,16 @@ function renderGame(app) {
     }
   }
 
-  // 方向键（单手，方向盘布局）
+  // 方向键（单手，方向盘布局）。淘汰后变灰且不再接收点击（旁观模式）
   const padY = boardY + 336;
   const cx = W / 2;
   const bs = 46, gap = 4;
   const accent = app.netMode && app.myRole === 'guest' ? CFG.COLOR.magenta : CFG.COLOR.cyan;
-  dpadBtn('dirUp', '↑', cx - bs / 2, padY, bs, 0, -1, accent);
-  dpadBtn('dirLeft', '←', cx - bs / 2 - bs - gap, padY + bs + gap, bs, -1, 0, accent);
-  dpadBtn('dirRight', '→', cx + bs / 2 + gap, padY + bs + gap, bs, 1, 0, accent);
-  dpadBtn('dirDown', '↓', cx - bs / 2, padY + (bs + gap) * 2, bs, 0, 1, accent);
+  const padDisabled = spectating;
+  dpadBtn('dirUp', '↑', cx - bs / 2, padY, bs, 0, -1, accent, padDisabled);
+  dpadBtn('dirLeft', '←', cx - bs / 2 - bs - gap, padY + bs + gap, bs, -1, 0, accent, padDisabled);
+  dpadBtn('dirRight', '→', cx + bs / 2 + gap, padY + bs + gap, bs, 1, 0, accent, padDisabled);
+  dpadBtn('dirDown', '↓', cx - bs / 2, padY + (bs + gap) * 2, bs, 0, 1, accent, padDisabled);
 
   // 房主独占开始/暂停/重置；队友只有方向键 + 退出房间
   if (!app.netMode || app.myRole === 'host') {
@@ -116,9 +142,12 @@ function renderGame(app) {
     D.mono('COMBO x' + st.combo, W - 30, boardY + 24, { size: 12, weight: '800', color: CFG.COLOR.amber, align: 'right', glow: CFG.COLOR.amber, blur: 12 });
   }
 
-  D.mono(app.netMode
-    ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
-    : '滑动棋盘或点方向键控制', W / 2, padY + 160, { size: 9, color: CFG.COLOR.muted, align: 'center' });
+  D.mono(spectating
+    ? '你已淘汰 · 观战中（两人都淘汰才会结算）'
+    : (app.netMode
+      ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
+      : '滑动棋盘或点方向键控制'), W / 2, padY + 160,
+  { size: 9, color: spectating ? CFG.COLOR.amber : CFG.COLOR.muted, align: 'center' });
 
   // 联机诊断条：预览模式没有调试器，把帧通道状态直接画出来，截图即可判断卡在哪一环。
   if (app.netMode) renderNetDiag(app, W, padY);
@@ -250,8 +279,9 @@ function renderNetDiag(app, W, padY) {
     W / 2, y, { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
-function dpadBtn(id, label, x, y, s, dx, dy, accent) {
+function dpadBtn(id, label, x, y, s, dx, dy, accent, disabled) {
   const c = ctx();
+  const col = disabled ? 'rgba(124,138,165,.35)' : accent;
   // 玻璃渐变底 + 霓虹描边 + 内发光
   const g = c.createLinearGradient(x, y, x, y + s);
   g.addColorStop(0, 'rgba(34,211,238,.14)');
@@ -259,12 +289,14 @@ function dpadBtn(id, label, x, y, s, dx, dy, accent) {
   c.save();
   c.fillStyle = g;
   D.rr(x, y, s, s, 7); c.fill();
-  c.strokeStyle = accent; c.lineWidth = 1.2;
-  c.shadowColor = accent; c.shadowBlur = 10;
+  c.strokeStyle = col; c.lineWidth = 1.2;
+  c.shadowColor = col; c.shadowBlur = disabled ? 0 : 10;
   D.rr(x, y, s, s, 7); c.stroke();
   c.restore();
-  D.text(label, x + s / 2, y + s / 2 + 1, { size: 19, weight: '700', color: accent, align: 'center', baseline: 'middle', glow: accent, blur: 8 });
-  D.hit(id, x, y, s, s, { x: dx, y: dy });
+  D.text(label, x + s / 2, y + s / 2 + 1,
+    { size: 19, weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
+  // 淘汰（旁观）时不再注册热区，点了也不会误触
+  if (!disabled) D.hit(id, x, y, s, s, { x: dx, y: dy });
 }
 
 function renderResult(app) {
@@ -529,11 +561,10 @@ function renderTeamRank(app) {
   D.backButton('teamRankBack', '返回主菜单');
   const cloudOn = !!(app.cloudReady && app.dataSource === 'cloud');
   sectionTitle('SQUAD SIGNAL // 组队榜', '组队排行榜',
-    cloudOn ? '同一组成员累计 · 同组可反复开局' : '本地模式 · 尚未连接云端');
+    cloudOn ? '按队伍累计总分排序 · 同组可反复开局' : '本地模式 · 尚未连接云端');
 
   const list = (app.teamRankList || []).slice();
-  if (!list.length) {
-    D.panel(20, 156, 350, 210, { fill: '#080D18', stroke: 'rgba(34,211,238,.25)' });
+  if (!list.length) {    D.panel(20, 156, 350, 210, { fill: '#080D18', stroke: 'rgba(34,211,238,.25)' });
     D.mono('[ 暂无组队排行数据 ]', D.LOGICAL_W / 2, 250,
       { size: 12, color: C.muted, align: 'center' });
     D.mono(cloudOn ? '完成一局组队后自动上榜' : '连接云端并组队玩一局后显示',
@@ -575,15 +606,20 @@ function renderTeamRank(app) {
 
     const names = profs.map((p) => (p.nickName || '匿名').slice(0, 5)).join(' + ');
     D.text(names, 144, y + rowH / 2 - 8, { size: 11, color: C.text, baseline: 'middle' });
-    D.mono('总局 ' + (g.totalGames || 0) + ' · 单局最高 ' + (g.bestScore || 0),
+    // 榜单单据是「队伍」：分数 = 该组历次组队局的团队总分累计
+    D.mono('局数 ' + (g.totalGames || 0) + ' · 场均 ' +
+      Math.round((g.totalScore || 0) / Math.max(1, g.totalGames || 0)),
       144, y + rowH / 2 + 10, { size: 8, color: C.muted, baseline: 'middle' });
-    D.mono(String(g.totalScore || 0), 358, y + rowH / 2, {
+    D.mono(String(g.totalScore || 0), 358, y + rowH / 2 - 2, {
       size: 14, color: i < 3 ? C.amber : C.cyan, align: 'right', baseline: 'middle'
+    });
+    D.mono('团队总分', 358, y + rowH / 2 + 12, {
+      size: 7, color: C.muted, align: 'right', baseline: 'middle'
     });
     if (i < list.length - 1) D.rect(32, y + rowH - 1, 326, 1, 'rgba(148,163,184,.08)');
   });
 
-  D.mono('组内成员相同即为同一组 · 一个人可以有多个组', D.LOGICAL_W / 2, 590,
+  D.mono('分数 = 该队伍历次组队局的团队总分累计 · 组内成员相同即为同一组', D.LOGICAL_W / 2, 590,
     { size: 9, color: C.muted, align: 'center' });
   D.button('teamRankRefresh', '刷新榜单', 20, 604, 350, 38, { size: 11 });
 }

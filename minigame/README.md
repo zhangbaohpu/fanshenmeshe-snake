@@ -42,6 +42,8 @@
 - **云端定帧基准由 `room.start` 写入（不依赖 `sync.begin` 写库）**：真机实测线上旧版 `sync` 的 `begin` 写库直接抛 `-504002`，房主诊断条 `begin:0/4` + `cloud.callFunction:fail`，队友 `UPLOAD FAIL: not_started`，两端 `frame:0 recv:0` —— 对局根本开不起来。现在 `room.start` 分配回合号时**同一次 update 里**写入本回合 `sync`（`startAt`/`tickMs`/`inputDelay`/空日志），房主的 `begin` 退化成幂等确认（`reused`），即使 `sync` 是旧构建/写库失败也能正常开局收帧；定帧基准全程只在服务端写一次，两端 `startAt` 必然相同
 - **官方通道优先、降级出口收口**：每次进房都由 `chooseTransport(plat)` 复位通道 —— 只有「平台是鸿蒙 / 本机帧通道被判定坏掉（`frameChannelBroken`，或登录帧同步连续 3 次失败）/ 帧同步根本没初始化」才走云端，两台安卓或 iOS 永远走官方帧同步（不会因为上一局和鸿蒙玩过就继续用云端）。降级时建房/加房会带 `forceCloud`，`room` 云函数把房间钉成 `transport=cloud` + `transportForced`（`get`/`start` 不再按平台重算），避免出现「一端云端、一端帧同步」直接连不上；该标记只在本会话内保持，重进小游戏会重新尝试官方通道
 - **手感（操作延迟）优化**：网络帧粒度 100ms→**50ms**；方向键改成**点一下就立刻 push**（不再等当前在途的 pull 落地、再随下一次请求上行，省掉约半个 RTT）；同一批连点由服务端**逐帧顺延**分配（旧实现全塞进同一帧，后写的覆盖前面的 —— 真机手感就是「点好几下才转方向」）。`tools/latency-probe.js` 实测（RTT 120ms）：输入生效 334ms→**172ms**，收帧 ~20fps
+- **点了转向却撞墙（反向自杀）**：旧实现判定「禁止 180° 掉头」用的是**待生效方向** `nextDir`；同一逻辑步（200ms）里连点两次时，第二次（如「下」之后再「左」）相对中间态是合法的，于是被放过，真正生效时却是从「右」直接拐「左」= 掉了 180° —— 蛇头钻进自己身体/撞墙。现在基准改成**已生效方向** `pl.dir`（`onInput` 与 `onFrame` 两端同规则），`stepPlayer` 再兜底挡一次；方向输入 push 失败会**重试一次**（丢一条方向就可能一头撞墙）
+- **一方淘汰 = 观战，不进结算**：确定性逻辑层只在**两人都淘汰**时结算（`players.every(!alive)`，测试锁定）；UI 补上旁观态 —— 棋盘半透明遮罩 `SPECTATING / 你已淘汰 · 观战中`、方向键变灰且不再注册热区、底部提示改成「两人都淘汰才会结算」；队友淘汰时给存活方显示「队友已淘汰 · 你独自继续」并 toast。新增 `onEliminated` 事件区分「我 / 队友」
 - **单人 / 组队战绩分开记**：`players.best/totalGames/totalScore/totalWords` **只统计单人**（个人榜、个人最高分）；组队另记 `coopBest/coopGames/coopScore/coopWords`，只作个人在组队里的明细，计入组队榜而不污染个人最高分。本地存档、数据中心、结算页同口径（组队结算显示 `COOP BEST`）
 - **结算落库可观测 + 组队榜修正**：结算页直接显示「云存档 / 组队榜」上报状态与失败原因（不再靠猜「词云空、榜单空」）；`submitRound` 的 `word_stats` 改为**并行写入**（旧实现一条词一次串行 await，词多时会被云函数超时砍在半路 → 词云空）；组队记录在结算时用房间状态**补齐 groupKey/成员**（队友由 probe 抢先起局时可能缺），成员资料按 openid 传，`teamRank` 缺档案时回查 `players` 补昵称头像；上报后 `await` 再刷新榜单
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
@@ -145,8 +147,8 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 ```
 
 29 套测试（`_` 开头的是手动探针，不进回归），重点：
-- `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）
-- `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词
+- `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）；掉头基准是「已生效方向」而非待生效方向（27 项）
+- `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词；一方淘汰不结算（旁观）、连点不反向自杀（29 项）
 - `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译（72 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
