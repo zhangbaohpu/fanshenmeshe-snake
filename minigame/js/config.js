@@ -90,6 +90,11 @@ const ROOM = {
 // 已接入腾讯云云开发环境（绑定本游戏 AppID），联网双人/云存档/真实好友榜已解锁
 const CLOUD_ENV = 'cloud1-d1ggzzpwwa3109113';
 
+// 客户端版本标记：会显示在大厅/房间页角落。
+// 排查「两台手机表现不一致」时先比这个 —— 真机上跑旧包是联机问题最常见的假象
+// （分享卡片打开的是线上版/体验版，而开发者工具扫码打开的是开发版）。
+const VERSION = '2026-12-13.1';
+
 // 数据库集合名
 const COLLECTION = {
   players: 'players',
@@ -109,5 +114,5 @@ module.exports = {
   SAVE_KEY, OLD_BEST_KEY, OLD_CLOUD_KEY, MAX_HISTORY,
   COMBO_WINDOW, COMBO_MAX, TICK_BASE, TICK_MIN, TICK_STEP, SCORE_PER_LEVEL,
   TIER, DIFFICULTY, DEFAULT_DIFFICULTY,
-  COLOR, NEON, SNAKE_COLORS, ROOM, CLOUD_ENV, COLLECTION, RETENTION_DAYS
+  COLOR, NEON, SNAKE_COLORS, ROOM, CLOUD_ENV, COLLECTION, RETENTION_DAYS, VERSION
 };

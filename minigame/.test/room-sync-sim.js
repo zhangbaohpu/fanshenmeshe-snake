@@ -328,5 +328,11 @@ const roomFn = sandbox.exports.main;
   ok(/app\.joinError && app\.roomCode/.test(main) && /async function toggleReady/.test(main),
     '点「准备」时若帧通道未连上，会先重连再继续');
 
+  console.log('[13] 版本戳：两台手机版本不一致时一眼可见');
+  const cfgSrc = fs.readFileSync(path.join(ROOT, 'js/config.js'), 'utf8');
+  ok(/const VERSION = '/.test(cfgSrc) && /VERSION/.test(cfgSrc),
+    'config 暴露客户端版本号');
+  ok(/CFG\.VERSION/.test(main), '每帧左下角绘制版本戳（截图即可判断是否旧包）');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

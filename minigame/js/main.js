@@ -2093,6 +2093,12 @@ function render() {
     case 'dataCenter': SG.renderDataCenter(app); break;
     default: S.renderBoot(app); break;
   }
+  // 版本戳：两台手机表现不一致时先比这个。分享卡片打开的是线上/体验版，
+  // 而开发者工具扫码打开的是开发版 —— 版本不同会表现为「一边有准备按钮、一边没有」。
+  if (CFG.VERSION) {
+    D.mono('v' + CFG.VERSION, 8, D.LOGICAL_H - 6,
+      { size: 7, color: 'rgba(124,138,165,.45)' });
+  }
   drawToast();
 }
 
