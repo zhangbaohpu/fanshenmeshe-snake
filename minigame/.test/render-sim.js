@@ -94,7 +94,10 @@ try {
   D.beginFrame();
   S.renderBoot(app);
   D.beginFrame(); // 触发 hitAreas = nextFrameHits
-  const hit = D.pick(195, 523); // bootEnter 按钮中心 (cx-92..cx+92, 500..546)
+  // 逻辑坐标 (195,523) 是 bootEnter 的中心；pick 收的是**屏幕**坐标，
+  // 自适应布局改了缩放/偏移（现在按宽度铺满、逻辑高度随设备变化），必须换算。
+  const sz = D.getSize();
+  const hit = D.pick(195 * sz.scale + sz.offsetX, 523 * sz.scale + sz.offsetY);
   if (hit && hit.id === 'bootEnter') { pass++; console.log('  OK  hotspots registered (bootEnter)'); }
   else { fail++; console.log('  FAIL hotspots registered :: got ' + (hit && hit.id)); }
 } catch (e) { fail++; console.log('  FAIL hotspots :: ' + e); }

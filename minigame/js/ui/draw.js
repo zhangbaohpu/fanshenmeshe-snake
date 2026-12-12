@@ -23,7 +23,12 @@ var FALLBACK_NEON = {
 if (!CFG.NEON) { CFG.NEON = FALLBACK_NEON; }
 
 const LOGICAL_W = 390;
-const LOGICAL_H = 844;
+// 逻辑高度不再写死 844：init() 按设备「可视高度 / 宽度比」重算，
+// 让 390 宽的坐标系直接铺满整屏（旧实现取 min(宽比,高比) 会把画面整体缩小并留黑边，
+// 真机上手感就是「字小、棋盘小、四周有黑边」）。
+let LOGICAL_H = 844;
+const MIN_LOGICAL_H = 720;   // 近似 16:9 的下限：再矮就按高度适配，避免内容被压扁
+const MAX_LOGICAL_H = 1020;  // 折叠屏/超长屏上限：避免元素间距被拉得过散
 
 let canvas = null;
 let ctx = null;
@@ -71,10 +76,23 @@ function init() {
   } catch (e) {}
   const safeBottom = 8;
   const availH = Math.max(200, sh - safeTop - safeBottom);
-  scale = Math.min(sw / LOGICAL_W, availH / LOGICAL_H);
+  // 以宽度为基准铺满：390 逻辑宽 → sw 像素，逻辑高度 = 可视高度 / 缩放比。
+  const scaleW = sw / LOGICAL_W;
+  let logicalH = availH / scaleW;
+  if (logicalH < MIN_LOGICAL_H) {
+    // 太矮（平板/横屏比例）：退回按高度适配，保持设计比例、可接受上下留白
+    logicalH = MIN_LOGICAL_H;
+    scale = availH / logicalH;
+  } else if (logicalH > MAX_LOGICAL_H) {
+    logicalH = MAX_LOGICAL_H;
+    scale = availH / logicalH;
+  } else {
+    scale = scaleW;
+  }
+  LOGICAL_H = logicalH;
   offsetX = (sw - LOGICAL_W * scale) / 2;
   offsetY = safeTop + (availH - LOGICAL_H * scale) / 2;
-  return { canvas, ctx, sw, sh, safeTop, scale, offsetX, offsetY };
+  return { canvas, ctx, sw, sh, safeTop, scale, offsetX, offsetY, logicalH };
 }
 
 function beginFrame() {
@@ -393,9 +411,16 @@ function getCanvas() { return canvas; }
 function getSize() { return { w: LOGICAL_W, h: LOGICAL_H, scale, offsetX, offsetY }; }
 
 module.exports = {
-  LOGICAL_W, LOGICAL_H,
+  LOGICAL_W,
   init, beginFrame, endFrame,
   hit, pick, toLogical, hitToScreenRect,
   rr, text, mono, rect, panel, button, modeCard, backButton,
   getCtx, getCanvas, getSize
 };
+
+// LOGICAL_H 是运行时算出来的（init 之后才有效），必须用 getter 暴露，
+// 否则各模块在 require 时就拿到初始的 844，永远看不到真实高度。
+Object.defineProperty(module.exports, 'LOGICAL_H', {
+  enumerable: true,
+  get: function () { return LOGICAL_H; }
+});

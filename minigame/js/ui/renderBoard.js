@@ -135,14 +135,15 @@ function ctxX(v) { return v; }
 function ctxY(v) { return v; }
 
 /** HUD 三个数据格 */
-function drawHud(score, best, level, y) {
+function drawHud(score, best, level, y, h) {
   const W = D.LOGICAL_W;
+  const H = h || 52;
   const labels = [['SCORE', String(score), CFG.COLOR.cyan], ['BEST', String(best), CFG.COLOR.amber], ['LEVEL', String(level), CFG.COLOR.magenta]];
   const gap = 8;
   const cw = (W - 40 - gap * 2) / 3;
   labels.forEach((it, i) => {
     const x = 20 + i * (cw + gap);
-    panelCell(x, y, cw, 52, it[1], it[0], it[2]);
+    panelCell(x, y, cw, H, it[1], it[0], it[2]);
   });
 }
 
@@ -162,8 +163,8 @@ function panelCell(x, y, w, h, value, label, color) {
   ctx.beginPath(); ctx.moveTo(x + 8, y + 0.5); ctx.lineTo(x + w, y + 0.5);
   ctx.strokeStyle = 'rgba(226,232,240,.18)'; ctx.stroke();
   ctx.restore();
-  D.text(value, x + w / 2, y + 26, { size: 21, weight: '800', color, align: 'center', baseline: 'middle', glow: color, blur: 12 });
-  D.mono(label, x + w / 2, y + 44, { size: 9, color: CFG.COLOR.muted, align: 'center', baseline: 'middle', letterSpacing: 1 });
+  D.text(value, x + w / 2, y + h * 0.5, { size: Math.round(h * 0.42), weight: '800', color, align: 'center', baseline: 'middle', glow: color, blur: 12 });
+  D.mono(label, x + w / 2, y + h * 0.85, { size: 9, color: CFG.COLOR.muted, align: 'center', baseline: 'middle', letterSpacing: 1 });
 }
 
 /**

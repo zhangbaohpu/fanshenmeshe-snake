@@ -312,16 +312,16 @@ function renderRoom(app) {
   D.button('roomRefresh', '刷新连接状态', 20, 566, 350, 32, { size: 10, radius: 4 });
   // 帧通道没连上：把原因画出来 + 给重试入口（否则玩家会以为「没有准备按钮」）
   if (app.joinError) {
-    D.panel(20, 604, 350, 64, { fill: 'rgba(244,114,182,.10)', stroke: 'rgba(244,114,182,.5)', cut: 4 });
-    D.mono('帧通道未连接：' + String(app.joinError).slice(0, 46), 32, 624,
+    D.panel(20, 600, 350, 56, { fill: 'rgba(244,114,182,.10)', stroke: 'rgba(244,114,182,.5)', cut: 4 });
+    D.mono('帧通道未连接：' + String(app.joinError).slice(0, 46), 32, 618,
       { size: 8, color: C.magenta });
-    D.mono('点「准备」或下面的按钮会重新连接', 32, 638, { size: 8, color: C.muted });
-    D.button('roomRetryJoin', '重试连接', 20, 674, 350, 36, { primary: true, size: 11 });
+    D.mono('点「准备」或下面的按钮会重新连接', 32, 632, { size: 8, color: C.muted });
+    D.button('roomRetryJoin', '重试连接', 20, 642, 350, 34, { primary: true, size: 11 });
   }
   const named = !!(app.roomProfiles && (app.roomProfiles.host || app.roomProfiles.guest) &&
     ((app.roomProfiles.host && app.roomProfiles.host.nickName) || (app.roomProfiles.guest && app.roomProfiles.guest.nickName)));
   D.mono(named ? '已显示双方头像昵称 · 房主青 / 队友品红' : '回首页点右上角头像可授权，昵称将同步给队友',
-    20, app.joinError ? 722 : 614, { size: 9, color: 'rgba(124,138,165,.7)' });
+    20, app.joinError ? 688 : 614, { size: 9, color: 'rgba(124,138,165,.7)' });
 }
 
 function memberRow(x, y, who, role, color, filled, profile, ready) {

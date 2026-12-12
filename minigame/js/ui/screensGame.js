@@ -72,33 +72,50 @@ function renderGame(app) {
       W / 2, 85, { size: 8, color: C.muted, align: 'center', baseline: 'middle' });
   }
 
-  RB.drawHud(st.score, app.profile.best, st.level, app.netMode ? 96 : 60);
+  // ===== 自适应布局 =====
+  // 逻辑高度由设备算出来（见 draw.init 的 LOGICAL_H），先把 HUD 与底部（方向盘/提示/诊断）
+  // 的高度扣掉，**剩下的高度全部给棋盘**。旧实现棋盘写死 320 且整体按 844 缩放到 0.87，
+  // 高屏手机上会空出一大截。
+  const H = D.LOGICAL_H;
+  const hudH = 48;
+  const hudY = app.netMode ? 88 : 56;
+  RB.drawHud(st.score, app.profile.best, st.level, hudY, hudH);
 
-  const boardY = app.netMode ? 160 : 122;
-  RB.drawBoard(st, app.particles, { x: (W - 320) / 2, y: boardY });
+  // 椭圆方向键：上下=竖椭圆、左右=横椭圆（长轴朝各自方向延伸）
+  const padBtnH = 58, padBtnW = 46, padGap = 6;
+  const padTotalH = padBtnH * 2 + padBtnW + padGap * 2;   // 174
+  const hintH = 14;
+  const diagH = app.netMode ? 40 : 0;
+  const boardTop = hudY + hudH + 8;
+  const boardMax = Math.min(W - 16, 400);
+  const boardSize = Math.max(248, Math.min(boardMax,
+    H - boardTop - padTotalH - hintH - diagH - 26));
+  const boardX = (W - boardSize) / 2;
+  const boardCY = boardTop + boardSize / 2;
+  RB.drawBoard(st, app.particles, { x: boardX, y: boardTop, size: boardSize });
 
   // 联机：一方淘汰 = 旁观，不进结算；只有两人都淘汰才结算（确定性逻辑层保证）
   const spectating = !!(app.netMode && st.started && !st.over && st.myAlive === false);
   const peerDead = !!(app.netMode && st.started && !st.over && st.otherAlive === false && st.myAlive);
   if (peerDead) {
-    D.panel(W / 2 - 92, boardY + 8, 184, 26, {
+    D.panel(W / 2 - 92, boardTop + 8, 184, 26, {
       fill: 'rgba(251,191,36,.16)', stroke: 'rgba(251,191,36,.6)', cut: 4
     });
-    D.mono('队友已淘汰 · 你独自继续', W / 2, boardY + 25,
+    D.mono('队友已淘汰 · 你独自继续', W / 2, boardTop + 25,
       { size: 9, color: C.amber, align: 'center' });
   }
   if (spectating) {
     const c = ctx();
     c.fillStyle = 'rgba(4,6,14,.55)';
-    c.fillRect((W - 320) / 2, boardY, 320, 320);
-    D.panel(W / 2 - 104, boardY + 116, 208, 88, {
+    c.fillRect(boardX, boardTop, boardSize, boardSize);
+    D.panel(W / 2 - 104, boardCY - 44, 208, 88, {
       fill: 'rgba(13,20,36,.96)', stroke: 'rgba(148,163,184,.5)', highlight: false
     });
-    D.text('SPECTATING', W / 2, boardY + 150,
+    D.text('SPECTATING', W / 2, boardCY - 10,
       { size: 22, weight: '800', color: N.white, align: 'center', glow: C.muted, blur: 12 });
-    D.mono('你已淘汰 · 观战中', W / 2, boardY + 172,
+    D.mono('你已淘汰 · 观战中', W / 2, boardCY + 12,
       { size: 10, color: C.muted, align: 'center', letterSpacing: 1 });
-    D.mono('等队友也淘汰后才会结算', W / 2, boardY + 190,
+    D.mono('等队友也淘汰后才会结算', W / 2, boardCY + 30,
       { size: 9, color: C.amber, align: 'center' });
   }
 
@@ -106,57 +123,59 @@ function renderGame(app) {
   if (st.paused) {
     const c = ctx();
     c.fillStyle = 'rgba(4,6,14,.92)';
-    c.fillRect((W - 320) / 2, boardY, 320, 320);
-    D.panel(W / 2 - 96, boardY + 104, 192, 132, {
+    c.fillRect(boardX, boardTop, boardSize, boardSize);
+    D.panel(W / 2 - 96, boardCY - 66, 192, 132, {
       fill: 'rgba(13,20,36,.96)', stroke: 'rgba(244,114,182,.5)',
       glow: 'rgba(244,114,182,.25)', glowBlur: 26, highlight: false
     });
-    D.text('PAUSED', W / 2, boardY + 148, { size: 26, weight: '800', color: N.white, align: 'center', glow: C.magenta, blur: 16 });
-    D.mono('信 号 已 冻 结', W / 2, boardY + 174, { size: 10, color: C.muted, align: 'center', letterSpacing: 2 });
+    D.text('PAUSED', W / 2, boardCY - 22, { size: 26, weight: '800', color: N.white, align: 'center', glow: C.magenta, blur: 16 });
+    D.mono('信 号 已 冻 结', W / 2, boardCY + 4, { size: 10, color: C.muted, align: 'center', letterSpacing: 2 });
     if (!app.netMode || app.myRole === 'host') {
-      D.button('resume', '继续游戏 →', W / 2 - 76, boardY + 194, 152, 36, { primary: true, size: 12 });
+      D.button('resume', '继续游戏 →', W / 2 - 76, boardCY + 24, 152, 36, { primary: true, size: 12 });
     } else {
-      D.mono('等待房主继续', W / 2, boardY + 212, { size: 10, color: C.amber, align: 'center' });
+      D.mono('等待房主继续', W / 2, boardCY + 42, { size: 10, color: C.amber, align: 'center' });
     }
   }
 
-  // 方向键（单手，方向盘布局）。淘汰后变灰且不再接收点击（旁观模式）
-  // 尺寸放大：真机单手操作时 46px 偏小、容易点空（尤其拇指按在边缘）。
-  // 58px + 6px 间距 = 盘面 186px，仍在暂停/重置按钮之间（左 96 / 右 294）以内。
-  const padY = boardY + 336;
+  // 方向键（单手方向盘布局）：上下竖椭圆、左右横椭圆，长轴朝对应方向
+  const padY = boardTop + boardSize + 10;
   const cx = W / 2;
-  const bs = 58, gap = 6;
   const accent = app.netMode && app.myRole === 'guest' ? CFG.COLOR.magenta : CFG.COLOR.cyan;
   const padDisabled = spectating;
-  dpadBtn('dirUp', '↑', cx - bs / 2, padY, bs, 0, -1, accent, padDisabled);
-  dpadBtn('dirLeft', '←', cx - bs / 2 - bs - gap, padY + bs + gap, bs, -1, 0, accent, padDisabled);
-  dpadBtn('dirRight', '→', cx + bs / 2 + gap, padY + bs + gap, bs, 1, 0, accent, padDisabled);
-  dpadBtn('dirDown', '↓', cx - bs / 2, padY + (bs + gap) * 2, bs, 0, 1, accent, padDisabled);
+  const upCY = padY + padBtnH / 2;
+  const midCY = padY + padBtnH + padGap + padBtnW / 2;
+  const downCY = padY + padBtnH + padGap + padBtnW + padGap + padBtnH / 2;
+  dpadBtn('dirUp', '↑', cx, upCY, padBtnW / 2, padBtnH / 2, 0, -1, accent, padDisabled);
+  dpadBtn('dirDown', '↓', cx, downCY, padBtnW / 2, padBtnH / 2, 0, 1, accent, padDisabled);
+  dpadBtn('dirLeft', '←', cx - padBtnW / 2 - padGap - padBtnH / 2, midCY,
+    padBtnH / 2, padBtnW / 2, -1, 0, accent, padDisabled);
+  dpadBtn('dirRight', '→', cx + padBtnW / 2 + padGap + padBtnH / 2, midCY,
+    padBtnH / 2, padBtnW / 2, 1, 0, accent, padDisabled);
 
-  // 房主独占开始/暂停/重置；队友只有方向键 + 退出房间
+  // 房主独占开始/暂停/重置；暂停/重置与「向上」键**保持水平**（同一垂直中心）
   if (!app.netMode || app.myRole === 'host') {
-    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, padY + (bs + gap) + 10, 76, 38, { size: 10 });
-    D.button('restart', '重置', W - 96, padY + (bs + gap) + 10, 76, 38, { size: 10 });
+    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, upCY - 19, 78, 38, { size: 10 });
+    D.button('restart', '重置', W - 98, upCY - 19, 78, 38, { size: 10 });
   }
 
   // 连击提示
   if (st.combo > 1) {
-    D.mono('COMBO x' + st.combo, W - 30, boardY + 24, { size: 12, weight: '800', color: CFG.COLOR.amber, align: 'right', glow: CFG.COLOR.amber, blur: 12 });
+    D.mono('COMBO x' + st.combo, W - 30, boardTop + 24, { size: 12, weight: '800', color: CFG.COLOR.amber, align: 'right', glow: CFG.COLOR.amber, blur: 12 });
   }
 
   D.mono(spectating
     ? '你已淘汰 · 观战中（两人都淘汰才会结算）'
     : (app.netMode
       ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
-      : '滑动棋盘或点方向键控制'), W / 2, padY + 200,
-  { size: 9, color: spectating ? CFG.COLOR.amber : CFG.COLOR.muted, align: 'center' });
+      : '滑动棋盘或点方向键控制'), W / 2, padY + padTotalH + 12,
+  { size: 9, color: spectating ? CFG.COLOR.amber : C.muted, align: 'center' });
 
   // 联机诊断条：预览模式没有调试器，把帧通道状态直接画出来，截图即可判断卡在哪一环。
-  if (app.netMode) renderNetDiag(app, W, padY);
+  if (app.netMode) renderNetDiag(app, W, padY + padTotalH + 26);
 }
 
 /** 诊断状态：ready / startGame / 收到帧数 / 本地步数 / 成员数，定位「不动」卡在哪一环 */
-function renderNetDiag(app, W, padY) {
+function renderNetDiag(app, W, baseY) {
   const ls = app.lockstep && typeof app.lockstep.getState === 'function' ? app.lockstep.getState() : null;
   const step = app.state && typeof app.state.stepCount === 'number' ? app.state.stepCount : 0;
   const running = app.state && app.state.started && !app.state.paused && !app.state.over;
@@ -198,8 +217,8 @@ function renderNetDiag(app, W, padY) {
     ' rcn:' + (ls && ls.reconnecting ? '1' : '0') +
     ' bc:' + bc + ' bind:' + bindFail + ' ' + plat +
     ' tr:' + (ls && ls.transport === 'cloud' ? 'cloud' : 'ls');
-  D.mono(line1, W / 2, padY + 216, { size: 8, color: C.muted, align: 'center' });
-  D.mono(line2, W / 2, padY + 228, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
+  D.mono(line1, W / 2, baseY, { size: 8, color: C.muted, align: 'center' });
+  D.mono(line2, W / 2, baseY + 10, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
   // 上行诊断：up=上传成功/失败次数（失败=服务端会判定本机离线并停止推帧）；
   // lg/dc=是否已被登出/断线（帧通道掉了但房间信息仍能读到，正是 recv 恒 0 的形态）。
   const upOk = ls ? (ls.uploadOkCount || 0) : 0;
@@ -209,7 +228,7 @@ function renderNetDiag(app, W, padY) {
   const line3 = '    up:' + upOk + '/' + upFail + ' lg:' + lg + ' dc:' + dc +
     ' rc:' + (ls ? (ls.noFrameRecoverCount || 0) : '-') +
     ' brk:' + (ls ? (ls.frameChannelBroken ? '1' : '0') : '-');
-  D.mono(line3, W / 2, padY + 240,
+  D.mono(line3, W / 2, baseY + 20,
     { size: 8, color: (upFail || lg === '1' || dc === '1') ? C.magenta : C.muted, align: 'center' });
   // 云端定帧中转专属：to=云端当前帧 / lat=轮询往返 / pf=轮询失败次数
   // fps=实测收帧速率（掉到 2 以下说明云函数或网络吃紧）/ in=输入延迟帧数 /
@@ -219,14 +238,14 @@ function renderNetDiag(app, W, padY) {
       ' lat:' + (ls.latencyMs || 0) + 'ms pf:' + (ls.pollFailCount || 0) +
       ' tick:' + (ls.frameMs || 0) + ' fps:' + (ls.framesPerSec || 0) +
       ' in:' + (ls.inputDelay || 0) + ' fst:' + (ls.firstFrameMs || 0);
-    D.mono(line4, W / 2, padY + 252,
+    D.mono(line4, W / 2, baseY + 30,
       { size: 8, color: (ls.pollFailCount || 0) > 0 ? C.magenta : C.muted, align: 'center' });
     const line5 = '    probe:' + (ls.probeCount || 0) +
       ' begin:' + (ls.beginOkCount || 0) + '/' + (ls.beginFailCount || 0) +
       ' pend:' + (ls.pendingCount || 0) + ' rnd:' + (ls.roundChangedCount || 0) +
       ((ls.lastProbeErr || ls.lastBeginErr)
         ? ' err:' + String(ls.lastProbeErr || ls.lastBeginErr).slice(0, 46) : '');
-    D.mono(line5, W / 2, padY + 264,
+    D.mono(line5, W / 2, baseY + 40,
       { size: 8, color: (ls.beginFailCount || ls.lastProbeErr) ? C.magenta : C.muted, align: 'center' });
   }
   const sdkErr = (ls && ls.lockStepError) || '';
@@ -241,26 +260,26 @@ function renderNetDiag(app, W, padY) {
   const rebound = ls ? (ls.reboundCount || 0) : 0;
   const upErr = (ls && ls.uploadErrText) || '';
   const rcErr = (ls && ls.noFrameErrText) || '';
-  let y = padY + (ls && ls.transport === 'cloud' ? 236 : 212);
+  let y = baseY + ((ls && ls.transport === 'cloud') ? 50 : 30);
   if (bindNames) {
     D.mono('BIND FAIL: ' + bindNames.slice(0, 58), W / 2, y,
       { size: 8, color: C.magenta, align: 'center' });
-    y += 12;
+    y += 10;
   }
   if (rebound) {
     D.mono('REBIND OK: ' + rebound + '（login/进房/开局后补绑成功）', W / 2, y,
       { size: 8, color: C.green, align: 'center' });
-    y += 12;
+    y += 10;
   }
   if (upErr) {
     D.mono('UPLOAD FAIL: ' + upErr.slice(0, 46), W / 2, y,
       { size: 8, color: C.magenta, align: 'center' });
-    y += 12;
+    y += 10;
   }
   if (rcErr) {
     D.mono('RECONNECT FAIL: ' + rcErr.slice(0, 42), W / 2, y,
       { size: 8, color: C.magenta, align: 'center' });
-    y += 12;
+    y += 10;
   }
   if (sdkErr) {
     // SDK/云端错误（如 stopLockStep:fail / -504002 云函数执行失败）直接画出来：
@@ -269,39 +288,46 @@ function renderNetDiag(app, W, padY) {
     const head = 'SDK ERR: ';
     const room = Math.max(20, 58 - head.length);
     D.mono(head + sdkErr.slice(0, room), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
-    y += 12;
+    y += 10;
     if (sdkErr.length > room) {
       D.mono('  ' + sdkErr.slice(room, room * 2), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
-      y += 12;
+      y += 10;
     }
   }
   if (startFail) {
     D.mono('START FAIL: ' + startFail.slice(0, 40), W / 2, y,
       { size: 8, color: C.magenta, align: 'center' });
-    y += 12;
+    y += 10;
   }
   D.mono(running ? '● 对局推进中' : '○ 对局未推进（若长时间不动请把本行截图发给开发者）',
     W / 2, y, { size: 8, color: running ? C.green : C.amber, align: 'center' });
 }
 
-function dpadBtn(id, label, x, y, s, dx, dy, accent, disabled) {
+/**
+ * 椭圆方向键（中心点 + 半径）。
+ * 长轴朝各自方向延伸：↑↓ 是竖椭圆（rx<ry），←→ 是横椭圆（rx>ry）。
+ */
+function dpadBtn(id, label, cx, cy, rx, ry, dx, dy, accent, disabled) {
   const c = ctx();
   const col = disabled ? 'rgba(124,138,165,.35)' : accent;
-  // 玻璃渐变底 + 霓虹描边 + 内发光
-  const g = c.createLinearGradient(x, y, x, y + s);
-  g.addColorStop(0, 'rgba(34,211,238,.14)');
+  const g = c.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
+  g.addColorStop(0, disabled ? 'rgba(124,138,165,.10)' : 'rgba(34,211,238,.18)');
   g.addColorStop(1, 'rgba(9,14,26,.96)');
   c.save();
+  c.beginPath();
+  c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
   c.fillStyle = g;
-  D.rr(x, y, s, s, 7); c.fill();
-  c.strokeStyle = col; c.lineWidth = 1.2;
-  c.shadowColor = col; c.shadowBlur = disabled ? 0 : 10;
-  D.rr(x, y, s, s, 7); c.stroke();
+  c.fill();
+  c.strokeStyle = col;
+  c.lineWidth = 1.4;
+  c.shadowColor = col;
+  c.shadowBlur = disabled ? 0 : 12;
+  c.stroke();
   c.restore();
-  D.text(label, x + s / 2, y + s / 2 + 1,
-    { size: Math.round(s * 0.42), weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
+  D.text(label, cx, cy + 1,
+    { size: Math.round(Math.min(rx, ry) * 0.95), weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
   // 淘汰（旁观）时不再注册热区，点了也不会误触
-  if (!disabled) D.hit(id, x, y, s, s, { x: dx, y: dy });
+  if (!disabled) D.hit(id, cx - rx, cy - ry, rx * 2, ry * 2, { x: dx, y: dy });
 }
 
 function renderResult(app) {
