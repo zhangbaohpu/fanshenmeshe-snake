@@ -109,11 +109,16 @@ function createCloudAdapter() {
       if (lock && lock.difficulty) data.difficulty = lock.difficulty;
       // 平台标识：服务端据此决定房间走帧同步还是云端定帧中转（鸿蒙帧同步不可用）
       if (lock && lock.platform) data.platform = lock.platform;
+      // 强制云端：本机平台看起来能用帧同步、实际帧通道坏掉（登录失败/帧引擎抛 undefined）时，
+      // 也要让房间在云端标记 cloud，否则队友按平台算出来是 lockstep，两端各走一条通道连不上。
+      if (lock && lock.forceCloud) data.forceCloud = true;
       return call('room', data);
     },
-    async joinRoom(code, profile, platform) {
+    async joinRoom(code, profile, platform, forceCloud) {
       const data = { action: 'join', code, profile: profile || {} };
       if (platform) data.platform = platform;
+      // 本机只能走云端时（鸿蒙 / 帧通道坏掉），让房间也强制云端，保证两端同通道
+      if (forceCloud) data.forceCloud = true;
       return call('room', data);
     },
     // 数据库 watch 权限不可靠时的兜底：经云函数读取房间状态

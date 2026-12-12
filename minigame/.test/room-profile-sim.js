@@ -40,7 +40,7 @@ ok(/hostProfile: room\.hostProfile/.test(src), 'join 返回房主 profile 给队
 console.log('[3] cloudAdapter 房间方法签名');
 const ca = fs.readFileSync(path.join(ROOT, 'js/adapters/cloudAdapter.js'), 'utf8');
 ok(/createRoom\(code, profile, lock\)/.test(ca), 'createRoom 接受 profile 与帧同步 lock 参数');
-ok(/joinRoom\(code, profile, platform\)/.test(ca), 'joinRoom 接受 profile 与平台标识（服务端据此判定联机通道）');
+ok(/joinRoom\(code, profile, platform, forceCloud\)/.test(ca), 'joinRoom 接受 profile / 平台标识 / 强制云端标记（服务端据此判定联机通道）');
 ok(/updateRoomProfile\(code, profile\)/.test(ca), '提供 updateRoomProfile 方法');
 
 console.log('\n[room-profile-sim] 全部通过，共 ' + pass + ' 项');

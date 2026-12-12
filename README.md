@@ -39,6 +39,7 @@
 - **云端定帧中转（鸿蒙/安卓混合房间的唯一可行通道）**：`room` 云函数按双方上报平台判定 —— 任一端是 `ohos` 则整房 `transport=cloud`，两端都切到 `cloudSync`。服务端权威定帧：`帧号 = floor((serverNow - startAt) / 100ms)`，动作帧号一律服务端分配（`to + delay`，`delay` 只能是 1~3，**1 是安全下限**），客户端只消费「服务端已走过的帧」，没有动作的帧本地补空帧 —— 与帧同步同等严格的两端一致
 - **开局卡好几秒 / 房主一直不动 / 手感延迟（云端通道三条根因与修法）**：① **冷启动**压在房主点开始那一发 `begin` 上（真机 1~3s，负载高更久）——改为进房间就每 400ms 打 `sync.probe` 预热，顺带把「房主已开局」告诉队友；② 旧实现 `startPolling()` 排在 `begin` 之后，begin 慢/返回 `ok:false` 时本机**一帧都不收**（画面永久不动）——改为开帧先跑轮询、begin 并行且失败自动重试；③ 旧实现固定 100ms `setInterval` + 在途丢弃，120ms 往返下只有 ~3.5 次/秒 ——改为「上一次落地就发下一次」的连续轮询（~8 次/秒），并把方向/控制帧**挂在下一次 poll 请求上**（`action:'poll'`）省掉一次独立 push 往返、`delay` 降到 1 帧。实测（`tools/latency-probe.js`，RTT 120ms）：房主首帧 2.4s→0.25s、队友首帧 2.6s→0.75s、消费帧率 4.2→9.7 fps、输入生效 ~550ms→~350ms
 - **云端通道的健壮性**：回合号以服务端为准（不一致时清空帧状态 + `roundChanged` 让 main 用服务端回合号重建对局，旧实现静默不推进=本机永久不动）；结算页重新武装 probe（否则「再来一局」队友卡在结算页）；对新版客户端 + 旧版 `sync` 云函数做协议协商（`unknown_action` 自动退回 `push`+`pull`，灰度期间不会彻底不能玩）
+- **官方通道优先、降级出口收口**：每次进房都由 `chooseTransport(plat)` 复位通道 —— 只有「平台是鸿蒙 / 本机帧通道被判定坏掉（`frameChannelBroken`，或登录帧同步连续 3 次失败）/ 帧同步根本没初始化」才走云端，两台安卓或 iOS 永远走官方帧同步（不会因为上一局和鸿蒙玩过就继续用云端）。降级时建房/加房会带 `forceCloud`，`room` 云函数把房间钉成 `transport=cloud` + `transportForced`（`get`/`start` 不再按平台重算），避免出现「一端云端、一端帧同步」直接连不上；该标记只在本会话内保持，重进小游戏会重新尝试官方通道
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
 - 词池/摆词用种子伪随机（mulberry32），全逻辑无 `Math.random` / `Date.now`
 - 蛇的位置、吃词、连击、计分、淘汰全部本地确定性判定，无云端仲裁、无 120ms 轮询
@@ -149,7 +150,7 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 - `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建、SDK 队列超时放行、对端先开帧可上传输入、广播计数、服务端已在下帧时跳过重复 startGame、监听逐个独立绑定（单个 API 缺失不连累其他）、startGame reject 留痕、already started 不回滚（服务端已开局不算失败）、缺 onSyncFrame 时抑制补发、登录/进房/开局/心跳四时机重绑失败监听（鸿蒙 onSyncFrame:throw 救回）、uploadFrame 抛错/reject 留痕、零帧时官方 reconnect 兜底、连续 3 次 SDK 内部 undefined 上传失败判定帧通道不可用（103 项）
 - `team-rank-sim.js` — 组队榜按组累计、同局幂等
 - `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖 / 授权按钮常驻不重建（一次点击）/ 建房 needUserInfo:false（29 项）
-- `cloud-sync-sim.js` — 云端定帧通道：probe 预热/开局通告 / poll 合并上行 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 失败也继续轮询）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 旧版云函数协议协商 / 两端确定性一致（72 项）
+- `cloud-sync-sim.js` — 云端定帧通道：probe 预热/开局通告 / poll 合并上行 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 失败也继续轮询）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 强制云端（transportForced）保证两端同通道 / 旧版云函数协议协商 / 两端确定性一致（80 项）
 
 ---
 

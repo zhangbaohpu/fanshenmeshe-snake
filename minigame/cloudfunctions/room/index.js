@@ -85,6 +85,11 @@ exports.main = async (event, context) => {
     const difficulty = (event.difficulty === 'hard' || event.difficulty === 'easy')
       ? event.difficulty : 'easy';
     const hostPlatform = cleanPlatform(event.platform);
+    // 强制云端通道：只用于「本机实际上不了官方帧同步」（鸿蒙原生就不支持；
+    // 或房主登录帧同步反复失败、帧通道被判定不可用）。这类房间必须在云端留下
+    // 标记，否则队友按平台判定会是 lockstep，两端各走一条通道直接连不上。
+    const forceCloud = event.forceCloud === true;
+    const transport = forceCloud ? 'cloud' : decideTransport(hostPlatform, '');
     await db.collection(ROOM).add({
       data: {
         roomId: code,
@@ -97,18 +102,21 @@ exports.main = async (event, context) => {
         guestProfile: { nickName: '', avatarUrl: '' },
         accessInfo,      // 帧同步房间凭证（仅成员可通过 get 读取）
         difficulty,      // 房主难度，队友加入时统一采用，保证两端确定性一致
-        // 联机通道：任一成员是鸿蒙 => 整个房间走云端定帧中转（帧同步在鸿蒙上不可用）
+        // 联机通道：官方帧同步优先；任一成员鸿蒙（或房主强制）=> 整房云端定帧中转
         hostPlatform,
         guestPlatform: '',
         hostReady: false,
         guestReady: false,
-        transport: decideTransport(hostPlatform, ''),
+        transport,
+        transportForced: forceCloud,
         createdAt: now,
         updatedAt: now,
         expireAt: now + TTL_MS
       }
     });
-    return { ok: true, code, hostProfile, difficulty, transport: decideTransport(hostPlatform, '') };
+    return {
+      ok: true, code, hostProfile, difficulty, transport, transportForced: forceCloud
+    };
   }
 
   if (action === 'join') {
@@ -122,8 +130,13 @@ exports.main = async (event, context) => {
     }
     const guestProfile = cleanProfile(event.profile);
     const guestPlatform = cleanPlatform(event.platform) || room.guestPlatform || '';
-    const transport = decideTransport(room.hostPlatform || '', guestPlatform);
+    // 强制云端：房主已强制（鸿蒙/帧同步不可用）或队友自己只能走云端（鸿蒙队友、
+    // 本机帧通道坏掉）时，整房都必须走云端，不能按平台各算各的。
+    const forceCloud = event.forceCloud === true;
+    const forced = forceCloud || !!room.transportForced;
+    const transport = forced ? 'cloud' : decideTransport(room.hostPlatform || '', guestPlatform);
     const patch = { updatedAt: now, expireAt: now + TTL_MS, guestPlatform, transport };
+    if (forceCloud) patch.transportForced = true;
     if (guestProfile.nickName || guestProfile.avatarUrl) patch.guestProfile = guestProfile;
     if (room.members.indexOf(OPENID) < 0) {
       patch.members = _.push([OPENID]);
@@ -138,7 +151,8 @@ exports.main = async (event, context) => {
       // 联机通道：服务端按双方平台判定，前端据此选用 lockstep 或云端定帧中转
       hostPlatform: room.hostPlatform || '',
       guestPlatform,
-      transport
+      transport,
+      transportForced: forced
     };
   }
 
@@ -169,7 +183,9 @@ exports.main = async (event, context) => {
       guestPlatform: room.guestPlatform || '',
       hostReady: !!room.hostReady,
       guestReady: !!room.guestReady,
-      transport: room.transport || decideTransport(room.hostPlatform, room.guestPlatform),
+      // 强制云端的房间不受平台重算影响（否则队友按平台会算出 lockstep）
+      transport: room.transportForced ? 'cloud' : (room.transport || decideTransport(room.hostPlatform, room.guestPlatform)),
+      transportForced: !!room.transportForced,
       updatedAt: room.updatedAt || 0
     };
   }
@@ -219,8 +235,8 @@ exports.main = async (event, context) => {
     const members = (room.members || []).slice().sort();
     const groupKey = members.join('|');
     // 联机通道在开局时再判定一次（队友可能晚于建房加入，且平台可能与房主不同）：
-    // 任一成员是鸿蒙 => 整个房间走云端定帧中转。
-    const transport = decideTransport(room.hostPlatform || '', room.guestPlatform || '');
+    // 任一成员是鸿蒙 => 整个房间走云端定帧中转；房主强制云端的房间保持不变。
+    const transport = room.transportForced ? 'cloud' : decideTransport(room.hostPlatform || '', room.guestPlatform || '');
     // 帧同步下词池/双蛇/计分全由两端确定性逻辑产生，云端只分配回合号 +
     // 保存组队榜所需的 groupKey/members（get 会返回给两端）。
     await db.collection(ROOM).doc(room._id).update({

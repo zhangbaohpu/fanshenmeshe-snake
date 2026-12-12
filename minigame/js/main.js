@@ -66,11 +66,15 @@ const app = {
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
   lockstepReady: false,    // 当前传输是否就绪
   lockstepError: '',
-  // 双通道：lockstep = 微信官方帧同步（安卓/iOS）；cloud = 云端定帧中转（鸿蒙等帧同步不可用的平台）。
+  // 双通道：lockstep = 微信官方帧同步（安卓/iOS，首选、延迟最低）；
+  // cloud = 云端定帧中转（鸿蒙原生不支持帧同步时的降级通道，延迟较高）。
   // 房间维度二选一，两端必须一致 —— 由房间成员平台决定（任一端鸿蒙 => 整房走 cloud）。
   transports: { lockstep: null, cloud: null },
   transport: 'lockstep',
-  lockstepLoggedIn: false
+  lockstepLoggedIn: false,
+  // 本机帧通道被判定不可用（登录帧同步反复失败 / uploadFrame 抛 undefined）：
+  // 之后的房间强制走云端，并在云端标记 transportForced，保证两端同一条通道。
+  lockstepBroken: false
 };
 
 let lastTs = 0;
@@ -235,10 +239,12 @@ function bindTransportEvents(t) {
   t.on('reconnected', () => toast('已重新连接'));
   t.on('reconnectFail', () => toast('重连失败，请检查网络'));
   // 帧通道整体不可用（鸿蒙实测：uploadFrame 抛 "Cannot read properties of undefined"，
-  // 即 SDK 内部 lockstep 引擎不存在）。此时等帧永远等不到，必须给用户明确结论。
+  // 即 SDK 内部 lockstep 引擎不存在）。官方帧同步这条路本机走不通，但云端定帧中转可用：
+  // 记下标记，下次建房/加房自动整房切到云端（并让云端把房间标记 transportForced）。
   t.on('frameChannelBroken', (d) => {
     app.lockstepError = 'frameChannelBroken:' + ((d && d.err) || '');
-    toast('当前设备的微信帧同步不可用，双人联机无法进行（请换安卓/iOS 手机）');
+    app.lockstepBroken = true;
+    toast('当前设备微信帧同步不可用，会改用云端兼容通道；请退出房间重新创建');
   });
   t.on('startFail', (info) => {
     // 带上 SDK 返回的业务码（如 4014 房间状态异常），真机可直接看到卡在哪。
@@ -325,6 +331,25 @@ function useTransport(name) {
   return true;
 }
 
+/**
+ * 房间入口统一判定本机该走哪条通道（官方帧同步优先，云端只作降级）。
+ *
+ * 必须每次进房都重新判定：上一局可能因为队友是鸿蒙而整房走了云端，
+ * 若不复位，下一局即使双方都是安卓也会继续用延迟更高的云端通道。
+ *
+ * @returns {boolean} 是否选择云端通道
+ */
+function chooseTransport(plat) {
+  const lsOk = !!(app.transports.lockstep && app.transports.lockstep.isInited());
+  const wantCloud = isOhosPlatform(plat) || app.lockstepBroken || !lsOk;
+  useTransport(wantCloud ? 'cloud' : 'lockstep');
+  if (wantCloud) {
+    console.log('[main] 本机走云端通道（原因：' +
+      (isOhosPlatform(plat) ? '鸿蒙无帧引擎' : app.lockstepBroken ? '帧通道不可用' : '帧同步不可用') + '）');
+  }
+  return wantCloud;
+}
+
 /** 帧同步登录失败原因 -> 用户可读提示 */
 function lockstepErrorText(raw) {
   const msg = String(raw || '');
@@ -366,6 +391,7 @@ async function ensureLockstep() {
       app.lockstepReady = true;
       app.lockstepLoggedIn = true;
       app.lockstepError = '';
+      app.lockstepBroken = false; // 登录恢复说明官方通道可用，取消强制云端
       console.log('[main] 帧同步服务登录成功（重试第 ' + (i + 1) + ' 次）');
       return true;
     } catch (e) {
@@ -373,9 +399,12 @@ async function ensureLockstep() {
       console.warn('[main] 帧同步登录重试 ' + (i + 1) + ' 失败', e);
     }
   }
-  // 帧同步登录始终失败（DNS/网络/平台）：有云端定帧中转就自动降级，鸿蒙也能联机
+  // 官方帧同步登录始终失败（DNS/网络/平台）：有云端定帧中转才降级。
+  // 降级必须带 app.lockstepBroken，建房时会请求服务端把房间标记 transportForced=cloud，
+  // 否则队友按平台会算出 lockstep，两端各走一条通道连不上。
   if (app.transports.cloud && app.transports.cloud.isInited()) {
     console.warn('[main] 帧同步不可用，降级到云端定帧中转：' + lastErr);
+    app.lockstepBroken = true;
     useTransport('cloud');
     return true;
   }
@@ -950,11 +979,14 @@ function genRoomCode() {
 async function createRoom() {
   if (!app.cloud) { toast('云开发未开启，联网双人暂不可用；单人可正常玩'); return; }
   const plat = myPlatform();
-  // 鸿蒙的微信帧同步帧引擎不存在（uploadFrame 必抛 undefined），本机直接走云端定帧中转；
-  // 其它平台先尝试帧同步，登录失败时 ensureLockstep 会自动降级到云端通道。
-  if (isOhosPlatform(plat)) useTransport('cloud');
+  // 官方帧同步优先：只有鸿蒙（无帧引擎）/ 本机帧通道被判定坏掉 / 帧同步根本没初始化
+  // 才走云端降级通道；每次进房重新判定，避免上一局的云端通道被带进新房间。
+  chooseTransport(plat);
   // 帧同步未登录时先重试登录（登录失败多为瞬时网络/DNS 问题），避免一次失败永久卡死
   if (!(await ensureLockstep())) return;
+  // ensureLockstep 可能因为登录彻底失败而降级到云端：这时必须让房间也强制云端
+  // （否则队友按平台会算出 lockstep，两端各走一条通道连不上）。
+  const forceCloud = app.transport === 'cloud';
   // 先切页显示「正在创建全新房间」，云函数往返期间不卡在旧页面。
   // 每次都建新房间：绝不复用上一次的房间号。
   app.roomCreating = true;
@@ -981,7 +1013,8 @@ async function createRoom() {
     app.hostClientId = lr.clientId || app.lockstep.getHostClientId();
     // 不自动 ready：双方需各自点「准备」，与官方 demo 一致
     const lock = {
-      accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0, platform: plat
+      accessInfo: lr.accessInfo, difficulty: app.difficulty, seat: 0,
+      platform: plat, forceCloud
     };
     const res = await app.cloud.createRoom(undefined, myDisplayProfile() || {}, lock);
     app.roomCode = res && res.code ? res.code : genRoomCode();
@@ -1026,19 +1059,22 @@ async function joinRoom() {
   if (app.keypadOpen) closeKeypad();
   if (!app.cloud) { toast('云开发未开启，联网双人暂不可用'); return; }
   const plat = myPlatform();
-  if (isOhosPlatform(plat)) useTransport('cloud');
+  chooseTransport(plat);
   if (!(await ensureLockstep())) return;
   const code = app.roomInput || '';
   if (code.length !== CFG.ROOM.codeLength) { toast('请输入 5 位房间号'); return; }
   try {
-    const res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat);
+    // 本机若只能走云端（鸿蒙 / 帧通道坏掉 / 登录降级），要让房间也强制云端：
+    // 否则房主那边按平台会算出 lockstep，两端各走一条通道直接连不上。
+    const forceCloud = app.transport === 'cloud';
+    const res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat, forceCloud);
     if (!res || !res.ok) {
       toast('加入失败：' + ((res && res.error) || '房间不存在'));
       return;
     }
-    // 通道必须两端一致：只要房主或本机有一方是鸿蒙（帧同步不可用），整房走云端定帧中转。
-    // 服务端 join 时也会按双方平台判定 transport，这里以服务端结论为准。
-    const wantCloud = res.transport === 'cloud' ||
+    // 通道必须两端一致：房主判定过云端（transportForced）或任一方是鸿蒙 => 整房云端。
+    // 以服务端结论为准，本机平台只作兜底。
+    const wantCloud = res.transport === 'cloud' || res.transportForced === true ||
       isOhosPlatform(plat) || isOhosPlatform(res.hostPlatform);
     if (wantCloud && app.transport !== 'cloud') useTransport('cloud');
 

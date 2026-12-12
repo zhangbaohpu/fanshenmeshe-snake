@@ -204,6 +204,40 @@ async function main() {
   const outsider = await makeCall('openid_other')('room', { action: 'get', code });
   ok(outsider.ok === false && outsider.error === 'not_member', '非成员读房间被拒');
 
+  console.log('[1b] 强制云端：本机帧通道不可用时把房间钉在 cloud（官方通道优先的降级出口）');
+  // 用独立的 openid：room.create 会顺手关掉该房主此前所有 open 房间，
+  // 继续用 openid_host 会把上面刚建好的测试房间关掉。
+  const host2 = makeCall('openid_host2');
+  const guest2 = makeCall('openid_guest2');
+  const guest3 = makeCall('openid_guest3');
+  const forcedRoom = await host2('room', {
+    action: 'create', profile: { nickName: '房主' }, platform: 'android', forceCloud: true
+  });
+  ok(forcedRoom.ok && forcedRoom.transport === 'cloud' && forcedRoom.transportForced === true,
+    '安卓房主强制云端建房 => transport=cloud + transportForced');
+  const joinForced = await guest2('room', {
+    action: 'join', code: forcedRoom.code, profile: { nickName: '队友' }, platform: 'ios'
+  });
+  ok(joinForced.ok && joinForced.transport === 'cloud' && joinForced.transportForced === true,
+    '双方平台都「像能用帧同步」也必须跟同一条通道（否则两端各走一条直接连不上）');
+  const getForced = await host2('room', { action: 'get', code: forcedRoom.code });
+  ok(getForced.transport === 'cloud' && getForced.transportForced === true,
+    'get 不会被平台重算覆盖回 lockstep');
+  const startForced = await host2('room', { action: 'start', code: forcedRoom.code });
+  ok(startForced.ok && startForced.transport === 'cloud', 'start 仍判定 cloud');
+  const host3 = makeCall('openid_host3');
+  const forcedLock = await host3('room', {
+    action: 'create', profile: { nickName: '房主' }, platform: 'android'
+  });
+  ok(forcedLock.transport === 'lockstep' && forcedLock.transportForced === false,
+    '两台安卓（不强制）仍然是官方帧同步 —— 官方通道优先');
+  const forceByGuest = await guest3('room', {
+    action: 'join', code: forcedLock.code, profile: { nickName: '队友' }, platform: 'android',
+    forceCloud: true
+  });
+  ok(forceByGuest.ok && forceByGuest.transport === 'cloud' && forceByGuest.transportForced === true,
+    '队友只能走云端时也能把房间强制成 cloud（房主轮询会跟着切通道）');
+
   console.log('[2] room 云函数：准备状态');
   const r1 = await hostCall('room', { action: 'ready', code, ready: true });
   const r2 = await guestCall('room', { action: 'ready', code, ready: true });
@@ -463,7 +497,13 @@ async function main() {
   ok(/require\('\.\/net\/cloudSync'\)/.test(mainSrc), 'main.js 引入 cloudSync');
   ok(/function useTransport/.test(mainSrc) && /function isOhosPlatform/.test(mainSrc),
     '存在通道切换与平台判定');
-  ok(/isOhosPlatform\(plat\)\) useTransport\('cloud'\)/.test(mainSrc), '鸿蒙本机直接走云端通道');
+  ok(/isOhosPlatform\(plat\)\) useTransport\('cloud'\)/.test(mainSrc) ||
+     /chooseTransport\(plat\)/.test(mainSrc), '鸿蒙本机直接走云端通道');
+  ok(/function chooseTransport/.test(mainSrc),
+    '进房统一判定通道：官方帧同步优先，每次复位（避免上一局的云端通道带进新房间）');
+  ok(/forceCloud/.test(mainSrc) && /data\.forceCloud = true/.test(
+    fs.readFileSync(path.join(ROOT, 'js/adapters/cloudAdapter.js'), 'utf8')),
+    '强制云端标记贯通到 room 云函数（两端同通道）');
   ok(/res\.transport === 'cloud'/.test(mainSrc), '队友按服务端判定的通道切换');
   ok(/snap\.transport === 'cloud'/.test(mainSrc), '房主按房间状态切换（队友可能是后加入的鸿蒙）');
   ok(/getState\(\)\.frameMs\) \|\| 34/.test(mainSrc), '逻辑帧时长取传输层权威值');
