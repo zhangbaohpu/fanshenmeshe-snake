@@ -244,7 +244,7 @@ async function main() {
   ok(log6.calls.indexOf('logout') === -1, '普通错误不触发会话重建');
   ok(log6.calls.filter((c) => c === 'createRoom').length === 1, '普通错误不重试建房');
 
-  console.log('[7] 开局看门狗：startGame 成功但服务端不下帧 → 重建会话并强制重发');
+  console.log('[7] 开局看门狗：startGame 成功但服务端不下帧 → 温和补发（绝不 logout）');
   const log7 = { calls: [] };
   const server7 = makeServer(log7);
   // 覆盖 startGame 计数（gated createRoom 用默认即可）
@@ -262,11 +262,13 @@ async function main() {
   ok(log7.calls.filter((c) => c === 'startGame').length === 1, '首次 startGame 调用一次');
   // 等待看门狗触发（20ms * 2 次余量）
   await sleep(90);
-  ok(healEvents >= 1, '无帧时触发了开局自愈事件');
-  ok(log7.calls.filter((c) => c === 'startGame').length >= 2, '自愈后强制重发了 startGame（绕过幂等守卫）');
-  ok(log7.calls.indexOf('logout') >= 0 && log7.calls.indexOf('login') >= 0,
-    '自愈过程执行了 logout→login 会话重建');
-  ok(ls7.getState().startRetryCount >= 1, 'startRetryCount 记录自愈次数');
+  ok(healEvents >= 1, '无帧时触发了开局补发事件');
+  ok(log7.calls.filter((c) => c === 'startGame').length >= 2, '补发后重新调用了 startGame（绕过幂等守卫）');
+  // 本轮根因回归：开局补发绝不能 logout/login。logout 会把本机踢出帧同步房间，
+  // 正是「队友动、房主不动」的直接制造者。会话重建只留给 createRoom 脏状态场景。
+  ok(log7.calls.indexOf('logout') === -1, '开局补发不触发 logout（保持帧同步连接，杜绝一端不动）');
+  ok(log7.calls.indexOf('login') === -1, '开局补发不触发 login（会话完好，无需重建）');
+  ok(ls7.getState().startRetryCount >= 1, 'startRetryCount 记录补发次数');
   ls7.reset(); // 停掉心跳定时器，让测试进程能退出
 
   console.log('[8] onLogout 后自动 login 重连（官方要求，旧代码只标记不重连）');

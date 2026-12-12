@@ -91,15 +91,17 @@ function createLockstep() {
   let serverStarted = false; // 诊断：onGameStart 真正到达（服务端已开局下帧），区别于本地调用过 startGame
   let startErrCode = 0;      // 诊断：startGame 返回的业务码（0=成功，如 4014=状态异常）
   let startCallCount = 0;    // 诊断：startGame 实际调用次数（幂等守卫是否挡住重试）
-  // 开局看门狗：startGame 返回成功但服务端不下帧时（官方 Q1：会话残留/房间服务
-  // 连接失效），本地 gameStart=true 会让幂等守卫挡死一切重试。开帧后若超时仍未
-  // 收到 onGameStart/帧，按官方手段 logout→login 重建房间服务会话并强制重发
-  // startGame，最多 2 次，避免死循环。这样用户点一次开始就能自动恢复，不再卡死。
+  // 开局看门狗：startGame 返回成功但服务端首帧来得慢时（真机 UDP 首帧常慢于 3s），
+  // 温和补发一次 startGame（startPercent=0 下幂等安全），帮服务端重新推一次帧节奏。
+  // 【本轮根因·重要】绝不能在这里 logout/login：微信 SDK 的 logout 会把本机踢出
+  // 帧同步房间，队友先收到帧、看门狗被解除、连接完好，房主却因 logout 掉线 →
+  // 正好表现成"队友动、房主不动"。logout 只应留给 createRoom 命中 stopLockStep
+  // 脏状态的自愈（那时还没进房间），开局阶段一律不碰会话。
   let startWatchdogTimer = null;
   let startRetryCount = 0;
-  let lastHealRound = 0;       // 最近一次自愈针对的回合：重发该回合时不重置计数
-  // 3 秒无帧即自愈（真机 UDP 正常开局 <1s）。可用全局覆盖以便测试快进。
-  const START_WATCHDOG_MS = (typeof globalThis !== 'undefined' && globalThis.__START_WATCHDOG_MS__) || 3000;
+  let lastHealRound = 0;       // 最近一次补发针对的回合：重发该回合时不重置计数
+  // 6 秒无帧才补发（给真机 UDP 首帧留足时间，避免误判后补发）。可用全局覆盖以便测试快进。
+  const START_WATCHDOG_MS = (typeof globalThis !== 'undefined' && globalThis.__START_WATCHDOG_MS__) || 6000;
   const START_MAX_RETRY = 2;
 
   /**
@@ -270,37 +272,40 @@ function createLockstep() {
 
   /**
    * 开局看门狗：startGame 成功后等待服务端真正下帧（onGameStart / onSyncFrame）。
-   * 若超时仍未下帧，说明房间服务会话残留/失效（官方 Q1 头号原因），本地
-   * gameStart=true 又会挡住幂等重试。此时按官方恢复手段 logout→login 重建
-   * 会话，清掉本地开帧标志后强制重发 startGame。两端都跑同样逻辑，能对齐。
+   * 若超时仍未下帧，只【温和补发】一次 startGame——清本地标志绕过幂等，直接
+   * 再调一次 server.startGame()（startPercent=0 下服务端会重新推帧节奏）。
+   *
+   * 【绝不 logout】上一次实现在这里做 logout→login 重建会话，结果把本机踢出
+   * 帧同步房间：队友先收到帧解除了自己的看门狗、连接完好继续跑；房主端却被
+   * logout 断开，再也收不到帧——正是"队友动、房主不动"的直接制造者。
+   * 会话重建只保留给 createRoom 遇到 stopLockStep 脏状态的场景（还没进房间）。
    */
   function armStartWatchdog(round) {
     stopStartWatchdog();
     startWatchdogTimer = setTimeout(() => {
       startWatchdogTimer = null;
-      // 已经收到帧或已在推进：说明开局成功，无需自愈
+      // 已经收到帧或已在推进：说明开局成功，无需补发
       if (serverStarted || receivedFrames > 0 || frameStart) return;
       if (!inited || !accessInfo || !gameStart) return;
       if (startRetryCount >= START_MAX_RETRY) {
-        console.warn('[lockstep] 开局自愈已达上限(' + startRetryCount + ')，仍无帧');
+        console.warn('[lockstep] 开局补发已达上限(' + startRetryCount + ')，仍无帧');
         emit('startStalled', { round });
         return;
       }
       startRetryCount++;
-      lastHealRound = round; // 标记这是针对该回合的自愈重发
+      lastHealRound = round; // 标记这是针对该回合的补发，重发时不重置计数
       console.warn('[lockstep] 开局看门狗：startGame 后 ' + START_WATCHDOG_MS +
-        'ms 无帧，重建会话后强制重发 startGame（第 ' + startRetryCount + ' 次）');
+        'ms 无帧，温和补发 startGame（第 ' + startRetryCount + ' 次，不 logout、保持连接）');
       emit('startSelfHeal', { round, attempt: startRetryCount });
-      // 清掉本地开帧标志，绕过幂等守卫；重建会话（logout→login）后重发。
+      // 只清本地开帧标志绕过幂等守卫，保持房间服务与 UDP 连接原样。
       gameStart = false;
       activeRound = 0;
       serverStarted = false;
       frameStart = false;
       frames.length = 0;
-      api.rebuildSession().then(() => {
-        if (!inited || !accessInfo) return;
-        return api.startGame(round);
-      }).catch((e) => console.warn('[lockstep] 开局自愈失败', e));
+      // 直接补发，不走 rebuildSession（logout 会把本机踢出房间）
+      Promise.resolve(api.startGame(round))
+        .catch((e) => console.warn('[lockstep] 补发 startGame 失败', e));
     }, START_WATCHDOG_MS);
   }
 

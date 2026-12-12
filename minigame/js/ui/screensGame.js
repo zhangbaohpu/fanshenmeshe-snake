@@ -137,9 +137,10 @@ function renderNetDiag(app, W, padY) {
   const rdy = app.allReady ? '1' : '0';
   const errc = ls ? (ls.startErrCode || 0) : 0;
   const calls = ls ? (ls.startCallCount || 0) : '-';
-  const heal = ls ? (ls.startRetryCount || 0) : '-';   // 开局看门狗自愈次数
-  // call=本地调用 / srv=服务端确认开局 / err=startGame业务码 / heal=开局自愈次数。
-  // 组合定位：call1 srv0 heal0=开局无帧待自愈；heal>0=已自动重建会话重发；
+  const heal = ls ? (ls.startRetryCount || 0) : '-';   // 开局看门狗补发次数
+  // call=本地调用 / srv=服务端确认开局 / err=startGame业务码 / heal=开局补发次数 /
+  // calls=startGame 实际调用次数（heal 增长但 calls 不变=补发被挡）。
+  // 组合定位：call1 srv0 heal0=开局无帧待补发；heal>0 calls>1=已温和补发（不断连）；
   // srv1 recv0=服务端开了局但本机收不到帧；recv>0 step0=帧到了逻辑没走。
   const line1 = 'NET rdy:' + rdy + ' call:' + call + ' srv:' + srv +
     ' err:' + errc + ' calls:' + calls + ' heal:' + heal;
