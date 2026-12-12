@@ -485,23 +485,29 @@ function createCloudSync(opts) {
     return Promise.resolve(call('sync', { action: 'begin', code, round })).then((res) => {
       if (res && res.ok) {
         beginOkCount++;
+        lastBeginErr = '';
         return res;
       }
       beginFailCount++;
       lastBeginErr = (res && res.error) || 'begin_failed';
-      scheduleBeginRetry(round, attempt);
+      // 定帧基准已由 room.start 写入时，begin 只是幂等确认：即使它失败，
+      // 只要已经在收帧就不能把「对局不可用」写进诊断条误导排查。
+      if (!serverStarted && receivedFrames === 0) scheduleBeginRetry(round, attempt);
       return res || null;
     }).catch((e) => {
       beginFailCount++;
-      lastBeginErr = String((e && (e.errMsg || e.message)) || e).slice(0, 60);
-      scheduleBeginRetry(round, attempt);
+      lastBeginErr = String((e && (e.errMsg || e.message)) || e).slice(0, 120);
+      if (!serverStarted && receivedFrames === 0) scheduleBeginRetry(round, attempt);
       return null;
     });
   }
 
   function scheduleBeginRetry(round, attempt) {
     if (attempt + 1 >= BEGIN_MAX_TRIES) {
-      lockStepError = 'begin:' + (lastBeginErr || 'failed');
+      // 已在收帧说明定帧基准没问题（多半是 room.start 写的），不记为错误
+      if (!serverStarted && receivedFrames === 0) {
+        lockStepError = 'begin:' + (lastBeginErr || 'failed');
+      }
       return;
     }
     if (beginTimer) return;

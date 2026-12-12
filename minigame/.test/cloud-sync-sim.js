@@ -251,8 +251,15 @@ async function main() {
   ok(probe0.ok && probe0.started === false, 'begin 之前 probe 返回 started:false（还没开局）');
   const started = await hostCall('room', { action: 'start', code });
   ok(started.ok && started.round === 1 && started.transport === 'cloud', '开局分配回合号并确认通道');
+  ok(started.startAt === fakeNow,
+    'room.start 直接写入本回合定帧基准（不再依赖 sync.begin 写库，旧版 sync 写失败也能开局）');
+  const probeEarly = await hostCall('sync', { action: 'probe', code });
+  ok(probeEarly.ok && probeEarly.started === true && probeEarly.round === 1 &&
+     probeEarly.startAt === started.startAt,
+    'room.start 之后 probe 就能看到 started:true（队友 400ms 内可起局，不必等房主 begin）');
   const begin1 = await hostCall('sync', { action: 'begin', code, round: 1 });
-  ok(begin1.ok && begin1.startAt === fakeNow, 'begin 写入定帧基准');
+  ok(begin1.ok && begin1.reused === true && begin1.startAt === started.startAt,
+    '房主 begin 命中幂等，复用 room.start 写的 startAt（两端帧号基准一致）');
   ok(begin1.inputDelay === 1, 'begin 的输入延迟=1 帧（安全下限，旧版固定 2 帧白吃 100ms）');
   const probe1 = await hostCall('sync', { action: 'probe', code });
   ok(probe1.ok && probe1.started === true && probe1.round === 1 && probe1.startAt === begin1.startAt,
@@ -334,10 +341,13 @@ async function main() {
 
   // 新回合：清掉上一段测试写入的日志，从干净状态开始
   fakeNow += 1000;
-  await hostCall('room', { action: 'start', code });   // round 2
+  const started2 = await hostCall('room', { action: 'start', code });   // round 2
   const round2 = 2;
+  ok(started2.round === round2 && started2.startAt > started.startAt,
+    '新回合由 room.start 重新写入定帧基准（startAt 前进、上一回合日志清空）');
   const b2 = await hostCall('sync', { action: 'begin', code, round: round2 });
-  ok(b2.ok && b2.reused === false, '新回合重新 begin（清空上一回合日志）');
+  ok(b2.ok && b2.startAt === started2.startAt,
+    '房主 begin 幂等复用新回合的 startAt（不会两端基准不同）');
   hApi.startGame(round2);
   gApi.startGame(round2);
   await flush();
@@ -438,6 +448,8 @@ async function main() {
   const badState = hostBad.getState();
   ok(badState.beginFailCount >= 1 && badState.pollFailCount === 0 || pullCalls > 0,
     'begin 失败被记录，且没有连带把轮询停掉');
+  ok(badState.frameStart === true && badState.serverStarted === true,
+    '定帧基准由 room.start 写入 => begin 全失败也能正常收帧开局（真机 -504002 场景的兜底）');
   hostBad.destroy();
 
   console.log('[8] 回合号以服务端为准：不一致时清空帧状态 + 通知上层重建');

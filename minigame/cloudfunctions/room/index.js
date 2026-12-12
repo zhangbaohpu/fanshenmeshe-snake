@@ -22,6 +22,9 @@ const ROOM = 'rooms';
 const CODE_LEN = 5;
 const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 剔除易混字符
 const TTL_MS = 2 * 60 * 60 * 1000;
+// 云端定帧参数（与 sync 云函数保持一致）：100ms 一帧，输入延迟 1 帧是安全下限
+const TICK_MS = 100;
+const INPUT_DELAY = 1;
 
 function genCode() {
   let s = '';
@@ -237,6 +240,17 @@ exports.main = async (event, context) => {
     // 联机通道在开局时再判定一次（队友可能晚于建房加入，且平台可能与房主不同）：
     // 任一成员是鸿蒙 => 整个房间走云端定帧中转；房主强制云端的房间保持不变。
     const transport = room.transportForced ? 'cloud' : decideTransport(room.hostPlatform || '', room.guestPlatform || '');
+    // 【关键】本回合的定帧基准直接由 room.start 写死，不再依赖 sync.begin：
+    // 真机实测线上旧版 sync 的 begin 写库会抛 -504002，房主 begin:0/4、队友
+    // UPLOAD FAIL: not_started，两端 frame:0 recv:0 —— 整个对局根本开不起来。
+    // room 云函数是建房/准备/开局都在用的成熟写通道，由它写基准后：
+    //   · 旧版 sync（只有 push/pull，没有 probe/poll）也能正常跑起来；
+    //   · 房主随后的 begin 会命中「同回合幂等」直接 reused，不再有失败面；
+    //   · 定帧基准只在本函数里写一次，不会出现两端 startAt 不同（分叉）。
+    const sync = {
+      round, startAt: now, tickMs: TICK_MS, inputDelay: INPUT_DELAY,
+      log: [], ended: false, createdAt: now
+    };
     // 帧同步下词池/双蛇/计分全由两端确定性逻辑产生，云端只分配回合号 +
     // 保存组队榜所需的 groupKey/members（get 会返回给两端）。
     await db.collection(ROOM).doc(room._id).update({
@@ -246,13 +260,13 @@ exports.main = async (event, context) => {
         groupKey,
         members,
         transport,
-        // 新回合清掉上一回合的定帧基准（sync 云函数 begin 时会重新写入）
-        sync: null,
+        // 新回合清掉上一回合日志并写入本回合定帧基准（sync 云函数 begin 会复用）
+        sync,
         updatedAt: now,
         expireAt: now + TTL_MS
       }
     });
-    return { ok: true, round, groupKey, members, transport };
+    return { ok: true, round, groupKey, members, transport, startAt: sync.startAt };
   }
 
   if (action === 'leave') {

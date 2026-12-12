@@ -190,7 +190,8 @@ function renderNetDiag(app, W, padY) {
     const line5 = '    probe:' + (ls.probeCount || 0) +
       ' begin:' + (ls.beginOkCount || 0) + '/' + (ls.beginFailCount || 0) +
       ' pend:' + (ls.pendingCount || 0) + ' rnd:' + (ls.roundChangedCount || 0) +
-      ((ls.lastProbeErr || ls.lastBeginErr) ? ' err:' + (ls.lastProbeErr || ls.lastBeginErr) : '');
+      ((ls.lastProbeErr || ls.lastBeginErr)
+        ? ' err:' + String(ls.lastProbeErr || ls.lastBeginErr).slice(0, 46) : '');
     D.mono(line5, W / 2, padY + 224,
       { size: 8, color: (ls.beginFailCount || ls.lastProbeErr) ? C.magenta : C.muted, align: 'center' });
   }
@@ -228,10 +229,17 @@ function renderNetDiag(app, W, padY) {
     y += 12;
   }
   if (sdkErr) {
-    // SDK 内部错误（如 stopLockStep:fail / bind:xxx）直接画出来：这是「一端不动」
-    // 的直接证据，真机截图即可确认，不再靠猜。
-    D.mono('SDK ERR: ' + sdkErr.slice(0, 40), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
+    // SDK/云端错误（如 stopLockStep:fail / -504002 云函数执行失败）直接画出来：
+    // 这是「一端不动 / 对局开不起来」的直接证据，真机截图即可确认，不再靠猜。
+    // 云函数错误动辄 120+ 字符，单行必然被截断，这里按 58 字符折两行显示。
+    const head = 'SDK ERR: ';
+    const room = Math.max(20, 58 - head.length);
+    D.mono(head + sdkErr.slice(0, room), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
     y += 12;
+    if (sdkErr.length > room) {
+      D.mono('  ' + sdkErr.slice(room, room * 2), W / 2, y, { size: 8, color: C.magenta, align: 'center' });
+      y += 12;
+    }
   }
   if (startFail) {
     D.mono('START FAIL: ' + startFail.slice(0, 40), W / 2, y,
