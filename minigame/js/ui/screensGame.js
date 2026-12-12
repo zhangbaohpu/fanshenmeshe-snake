@@ -493,7 +493,8 @@ function renderRank(app) {
     cloudOn ? '真实玩家数据 · 云端实时同步' : '本地模式 · 尚未连接云端');
 
   const list = (app.rankList || []).slice();
-  const myProfile = UserProfile.getProfile();
+  const myProfile = UserProfile.getDisplayProfile
+    ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
   const myBest = app.profile.best || 0;
   const hasData = list.length > 0;
 
@@ -663,24 +664,31 @@ function renderDataCenter(app) {
     D.mono(s[0], x + 43, 346, { size: 8, color: CFG.COLOR.muted, align: 'center' });
   });
 
-  D.mono('最近对局（最多 50 局）', 20, 382, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  // 身份：未授权时是随机默认昵称，可在这里换一个；点右上角徽章可授权真实头像昵称
+  const isDefault = UserProfile.isDefaultIdentity ? UserProfile.isDefaultIdentity() : false;
+  const disp = UserProfile.getDisplayProfile ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
+  D.mono((isDefault ? '默认昵称：' : '头像昵称：') + ((disp && disp.nickName) || '访客'),
+    20, 374, { size: 9, color: isDefault ? CFG.COLOR.magenta : CFG.COLOR.muted });
+  if (isDefault) D.button('dcRerollName', '换个昵称', 250, 358, 120, 26, { size: 9 });
+
+  D.mono('最近对局（最多 50 局）', 20, 404, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
   const recs = (app.myRecords || []).slice(0, 3);
   if (!recs.length) {
-    D.mono('NO LOG // 完成一局后自动记录', 20, 410, { size: 10, color: CFG.COLOR.muted });
+    D.mono('NO LOG // 完成一局后自动记录', 20, 432, { size: 10, color: CFG.COLOR.muted });
   } else {
     recs.forEach((r, i) => {
-      const y = 398 + i * 52;
-      D.panel(20, y, 350, 46, { fill: 'rgba(13,20,36,.8)', stroke: 'rgba(34,211,238,.22)', cut: 6 });
-      D.mono((r.mode === 'coop_online' ? '联网双人' : '单人') + ' · ' + (r.duration || 0) + 's', 32, y + 19, { size: 9, color: CFG.COLOR.muted });
-      D.text(String(r.score) + ' 分', 358, y + 19, { size: 13, weight: '700', color: CFG.COLOR.cyan, align: 'right' });
-      D.mono((r.words || []).slice(0, 10).join(' '), 32, y + 37, { size: 9, color: CFG.COLOR.muted });
+      const y = 420 + i * 50;
+      D.panel(20, y, 350, 44, { fill: 'rgba(13,20,36,.8)', stroke: 'rgba(34,211,238,.22)', cut: 6 });
+      D.mono((r.mode === 'coop_online' ? '联网双人' : '单人') + ' · ' + (r.duration || 0) + 's', 32, y + 18, { size: 9, color: CFG.COLOR.muted });
+      D.text(String(r.score) + ' 分', 358, y + 18, { size: 13, weight: '700', color: CFG.COLOR.cyan, align: 'right' });
+      D.mono((r.words || []).slice(0, 10).join(' '), 32, y + 36, { size: 9, color: CFG.COLOR.muted });
     });
   }
 
-  D.mono('存档管理', 20, 566, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
-  D.button('dcExport', '导出备份', 20, 578, 108, 38, { size: 10 });
-  D.button('dcImport', '导入备份', 136, 578, 108, 38, { size: 10 });
-  D.button('dcClear', '清空存档', 252, 578, 118, 38, { size: 10, magenta: true });
+  D.mono('存档管理', 20, 582, { size: 10, color: CFG.COLOR.magenta, letterSpacing: 1 });
+  D.button('dcExport', '导出备份', 20, 594, 108, 38, { size: 10 });
+  D.button('dcImport', '导入备份', 136, 594, 108, 38, { size: 10 });
+  D.button('dcClear', '清空存档', 252, 594, 118, 38, { size: 10, magenta: true });
 }
 
 module.exports = {

@@ -719,9 +719,13 @@ function persistGameOver(record) {
     // 2) 云端上报：写 rounds/players/word_stats
     if (app.cloud && app.cloudReady) {
       try {
-        const prof = UserProfile.getProfile();
-        const res = await app.cloud.saveRound(record,
-          prof ? { nickName: prof.nickName, avatarUrl: prof.avatarUrl } : {});
+        // 未授权时用默认身份上报，但带上 isDefault 标记 —— 云端不会用它覆盖真实昵称
+        const disp = UserProfile.getDisplayProfile ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
+        const isDefault = UserProfile.isDefaultIdentity ? UserProfile.isDefaultIdentity() : false;
+        const profArg = disp ? {
+          nickName: disp.nickName || '', avatarUrl: disp.avatarUrl || '', isDefault
+        } : {};
+        const res = await app.cloud.saveRound(record, profArg);
         app.cloudLastSyncOk = !!(res && res.ok);
         app.cloudLastSyncError = res && res.ok ? '' : String((res && res.error) || 'save_failed');
         console.log('[main] 云上报', app.cloudLastSyncOk ? '成功' : '失败', res);
@@ -753,7 +757,16 @@ function persistGameOver(record) {
             matchId: record.matchId,
             // key 必须是 openid（云函数按成员 openid 取昵称头像），不能是 host/guest
             memberProfiles: buildMemberProfilesByOpenid(),
-            profile: UserProfile.getProfile()
+            profile: (function () {
+              const disp = UserProfile.getDisplayProfile
+                ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
+              if (!disp) return null;
+              return {
+                nickName: disp.nickName || '',
+                avatarUrl: disp.avatarUrl || '',
+                isDefault: UserProfile.isDefaultIdentity ? UserProfile.isDefaultIdentity() : false
+              };
+            })()
           });
           app.teamRankReport = {
             ok: !!(tr && tr.ok), counted: !!(tr && tr.counted),
@@ -889,6 +902,16 @@ function handleTap(tx, ty) {
       // 榜单页手动刷新（上报是异步的，刚打完一局时列表可能还没拉到）
       refreshData().then(() => toast('榜单已刷新')).catch(() => toast('刷新失败，请检查网络'));
       break;
+    case 'dcRerollName':
+      // 未授权时换一个默认昵称（已授权则以微信资料为准）
+      if (UserProfile.isDefaultIdentity && UserProfile.isDefaultIdentity()) {
+        const id = UserProfile.rerollIdentity();
+        toast('新昵称：' + id.nickName);
+        syncMyRoomProfile();
+      } else {
+        toast('正在使用微信头像昵称，点右上角可更新');
+      }
+      break;
     case 'roomReady':
       toggleReady(); break;
     case 'roomStart':
@@ -984,8 +1007,15 @@ function restart() {
     // 最高权限：只有发起人（房主）能重置/再来一局
     if (app.myRole !== 'host') { toast('只有房主可以重置游戏'); return; }
     const over = app.plugin.isOver && app.plugin.isOver();
-    // 结算页的「再来一局」= 新回合（round + 1），走云端分配 + 开局握手
-    if (over || app.screen === 'result' || app.screen === 'roundCloud') return roomStart();
+    // 结算页的「再来一局」= 新回合（round + 1），走云端分配 + 开局握手。
+    // 必须给出即时反馈 + 兜底 catch：否则任何一步早退或异常都表现成「点了没反应」。
+    if (over || app.screen === 'result' || app.screen === 'roundCloud') {
+      toast('正在开下一局…');
+      return Promise.resolve(roomStart()).catch((e) => {
+        console.warn('[main] 再来一局失败', e);
+        toast('开局失败：' + ((e && (e.errMsg || e.message)) || '请重试'));
+      });
+    }
     // 对局中的「重置」= 同一回合回到起点，控制帧让两端同帧复位
     const st = app.lockstep && app.lockstep.getState();
     if (st && st.gameStart && app.lockstep.uploadControl(Lockstep.CTRL.RESET)) {
@@ -1313,15 +1343,24 @@ async function roomStart() {
     if (app.lockstep.bindRoom) app.lockstep.bindRoom(app.roomCode, true);
   }
   if (!requireLockstep()) return;
-  if (!app.peerId) {
+  // 队友是否还在房间：以最近一次房间状态为准（app.peerId 可能是上一局留下的旧值），
+  // 否则会走进「点了开始却什么都没发生」的分支。
+  const memberCount = ((lastRoomState && lastRoomState.members) || []).length;
+  if (memberCount < 2) {
     await pollRoom(app.roomCode);
-    if (!app.peerId) { toast('等待队友加入后再开始'); return; }
+    const n2 = ((lastRoomState && lastRoomState.members) || []).length;
+    if (n2 < 2) { toast('队友不在房间，请等队友加入后再开始'); return; }
   }
-  // 官方 ready 校验：memberList 两端都 isReady 才允许开始
-  await app.lockstep.getRoomInfo();
-  if (!app.lockstep.isAllReady()) {
-    toast('请等双方都点「准备」后再开始');
-    return;
+  app.peerId = 'peer';
+  // ready 校验只对第一局有意义：结算页点「再来一局」时双方都还在房间里等着，
+  // 再卡「双方都要点准备」会出现「点了没反应」（云端通道尤其明显）。
+  const rematch = app.screen === 'result' || app.screen === 'roundCloud' || (lastRoomRound || 0) > 0;
+  if (!rematch) {
+    await app.lockstep.getRoomInfo();
+    if (!app.lockstep.isAllReady()) {
+      toast('请等双方都点「准备」后再开始');
+      return;
+    }
   }
   try {
     let round = (lastRoomRound || 0) + 1;
@@ -1685,10 +1724,19 @@ function authorizeUser() {
   });
 }
 
-/** 当前用户可上报的展示资料（去掉无关字段） */
+/**
+ * 当前用户可上报的展示资料（去掉无关字段）。
+ * 未授权时用默认身份（随机昵称），队友/房间里就不会再看到「匿名」。
+ */
 function myDisplayProfile() {
-  const p = UserProfile.getProfile();
-  return p ? { nickName: p.nickName || '', avatarUrl: p.avatarUrl || '' } : null;
+  const p = UserProfile.getDisplayProfile ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
+  if (!p) return null;
+  const isDefault = UserProfile.isDefaultIdentity ? UserProfile.isDefaultIdentity() : false;
+  return {
+    nickName: p.nickName || '',
+    avatarUrl: p.avatarUrl || '',
+    isDefault
+  };
 }
 
 /** 把用户授权的头像昵称上报云端 players（异步、失败不打断游戏） */

@@ -164,5 +164,31 @@ function playerDoc() {
   ok(/buildMemberProfilesByOpenid/.test(mainSrc) && /snap\.groupKey/.test(mainSrc),
     '结算时补齐组队榜所需的 groupKey/成员，并用 openid 作 key 传成员资料');
 
+  console.log('[9] 未授权默认身份：能写进空档案，但绝不覆盖真实昵称');
+  // 已有真实昵称（用户授权过），随后用默认身份上报 => 昵称保持真实
+  await submitRound({ record: solo(50, []), profile: { nickName: '默认的猫', isDefault: true } });
+  ok(playerDoc().nickName === '阿甲', '默认昵称不会覆盖已授权的真实昵称');
+  // 用户主动授权后（isDefault=false）可以覆盖
+  await submitRound({ record: solo(60, []), profile: { nickName: '新阿甲', isDefault: false } });
+  ok(playerDoc().nickName === '新阿甲', '真实昵称可以正常更新');
+  // 库里没有昵称时（新玩家），默认身份要能写进去，头像栏就不会空着
+  sandboxOpenid = 'u_new';
+  await submitRound({ record: solo(10, []), profile: { nickName: '沉默的鲸鱼', isDefault: true } });
+  const newP = Object.keys(stores.players).map((k) => stores.players[k]).find((p) => p._openid === 'u_new');
+  ok(newP && newP.nickName === '沉默的鲸鱼', '新玩家没有昵称时，默认身份会被写入（榜单不再空白）');
+  sandboxOpenid = 'u1';
+
+  console.log('[10] 默认身份模块与 UI 接线');
+  const upSrc = fs.readFileSync(path.join(ROOT, 'js/systems/userProfile.js'), 'utf8');
+  ok(/function getDisplayProfile/.test(upSrc) && /function getIdentity/.test(upSrc),
+    'userProfile 提供默认身份（随机昵称 + 持久化）与展示用 profile');
+  ok(/isDefaultIdentity/.test(upSrc) && /IDENTITY_KEY/.test(upSrc),
+    '默认身份可判定、按设备持久化');
+  const screensSrc = fs.readFileSync(path.join(ROOT, 'js/ui/screens.js'), 'utf8');
+  ok(/getDisplayProfile/.test(screensSrc) && /默认昵称/.test(screensSrc),
+    '右上角徽章不再显示「授权头像昵称」，改为默认昵称 + 点此设置');
+  ok(/dcRerollName/.test(uiSrc) && /rerollIdentity/.test(upSrc),
+    '数据中心可以换一个默认昵称');
+
   console.log('\n[score-split-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

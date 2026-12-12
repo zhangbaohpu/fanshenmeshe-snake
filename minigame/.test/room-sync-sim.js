@@ -261,5 +261,18 @@ const roomFn = sandbox.exports.main;
   ok(/function renderTeamRank/.test(sg), '组队排行榜页面存在');
   ok(/reportTeamRank/.test(ca) && /getTeamRank/.test(ca), '云适配器提供组队榜接口');
 
+  console.log('[9] 再来一局 / 暂停 / 重置');
+  ok(/const rematch = app\.screen === 'result'/.test(main),
+    '结算页「再来一局」不再卡「双方都要点准备」（ready 只管第一局）');
+  ok(/正在开下一局/.test(main) && /Promise\.resolve\(roomStart\(\)\)\.catch/.test(main),
+    '再来一局有即时反馈，异常会 toast 而不是静默「没反应」');
+  ok(/队友不在房间，请等队友加入后再开始/.test(main),
+    '队友不在房间时明确提示（而不是走进静默分支）');
+  ok(/uploadControl\(Lockstep\.CTRL\.RESET\)/.test(main) && /Lockstep\.CTRL\.PAUSE/.test(main),
+    '对局中「重置 / 暂停」仍走房主控制帧（两端同帧生效）');
+  const coopSrc2 = fs.readFileSync(path.join(ROOT, 'js/modes/coopOnline.js'), 'utf8');
+  ok(/obj\.c === CTRL\.PAUSE/.test(coopSrc2) && /doReset/.test(coopSrc2),
+    '玩法层处理 PAUSE/RESUME/RESET 控制帧');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

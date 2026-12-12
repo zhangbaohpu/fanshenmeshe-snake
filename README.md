@@ -44,6 +44,8 @@
 - **手感（操作延迟）优化**：网络帧粒度 100ms→**50ms**；方向键改成**点一下就立刻 push**（不再等当前在途的 pull 落地、再随下一次请求上行，省掉约半个 RTT）；同一批连点由服务端**逐帧顺延**分配（旧实现全塞进同一帧，后写的覆盖前面的 —— 真机手感就是「点好几下才转方向」）。`tools/latency-probe.js` 实测（RTT 120ms）：输入生效 334ms→**172ms**，收帧 ~20fps
 - **点了转向却撞墙（反向自杀）**：旧实现判定「禁止 180° 掉头」用的是**待生效方向** `nextDir`；同一逻辑步（200ms）里连点两次时，第二次（如「下」之后再「左」）相对中间态是合法的，于是被放过，真正生效时却是从「右」直接拐「左」= 掉了 180° —— 蛇头钻进自己身体/撞墙。现在基准改成**已生效方向** `pl.dir`（`onInput` 与 `onFrame` 两端同规则），`stepPlayer` 再兜底挡一次；方向输入 push 失败会**重试一次**（丢一条方向就可能一头撞墙）
 - **一方淘汰 = 观战，不进结算**：确定性逻辑层只在**两人都淘汰**时结算（`players.every(!alive)`，测试锁定）；UI 补上旁观态 —— 棋盘半透明遮罩 `SPECTATING / 你已淘汰 · 观战中`、方向键变灰且不再注册热区、底部提示改成「两人都淘汰才会结算」；队友淘汰时给存活方显示「队友已淘汰 · 你独自继续」并 toast。新增 `onEliminated` 事件区分「我 / 队友」
+- **再来一局 / 暂停 / 重置**：结算页「再来一局」不再卡「双方都要点准备」（ready 只管第一局；rematch 直接开新回合），点击立即 toast「正在开下一局…」，任何异常都会兜底 toast（旧实现是 fire-and-forget，早退或异常表现为「点了没反应」）；开局面按**房间成员数**校验队友是否还在（不再依赖可能过期的 `peerId`）。暂停/继续/重置仍走房主控制帧，两端同帧生效
+- **未授权也有身份**：没点头像昵称授权时自动生成**随机昵称**（如「沉默的鲸鱼」，按设备持久化）+ 首字色块头像，右上角徽章显示「默认昵称 · 点此设置」，数据中心可「换个昵称」；上报云端时带 `isDefault` 标记 —— 默认名只写进空档案（新玩家上榜不再空白），**不会覆盖已授权的真实昵称**（`submitRound` 与 `teamRank` 双向守护）
 - **单人 / 组队战绩分开记**：`players.best/totalGames/totalScore/totalWords` **只统计单人**（个人榜、个人最高分）；组队另记 `coopBest/coopGames/coopScore/coopWords`，只作个人在组队里的明细，计入组队榜而不污染个人最高分。本地存档、数据中心、结算页同口径（组队结算显示 `COOP BEST`）
 - **结算落库可观测 + 组队榜修正**：结算页直接显示「云存档 / 组队榜」上报状态与失败原因（不再靠猜「词云空、榜单空」）；`submitRound` 的 `word_stats` 改为**并行写入**（旧实现一条词一次串行 await，词多时会被云函数超时砍在半路 → 词云空）；组队记录在结算时用房间状态**补齐 groupKey/成员**（队友由 probe 抢先起局时可能缺），成员资料按 openid 传，`teamRank` 缺档案时回查 `players` 补昵称头像；上报后 `await` 再刷新榜单
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
@@ -149,14 +151,14 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 29 套测试（`_` 开头的是手动探针，不进回归），重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）；掉头基准是「已生效方向」而非待生效方向（27 项）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词；一方淘汰不结算（旁观）、连点不反向自杀（29 项）
-- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译（72 项）
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译 + 再来一局不卡准备/不静默失败（78 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）
 - `lifecycle-serial-sim.js` — 房间生命周期：串行有序、stopLockStep 错误监听、新房清旧错、endGame 幂等、脏状态自动 logout→login 重建会话重试、开局看门狗【温和补发 startGame 且绝不 logout/login（防一端不动）】、onLogout 自动 login 重连、收到帧后补发解除、普通错误不重建、SDK 队列超时放行、对端先开帧可上传输入、广播计数、服务端已在下帧时跳过重复 startGame、监听逐个独立绑定（单个 API 缺失不连累其他）、startGame reject 留痕、already started 不回滚（服务端已开局不算失败）、缺 onSyncFrame 时抑制补发、登录/进房/开局/心跳四时机重绑失败监听（鸿蒙 onSyncFrame:throw 救回）、uploadFrame 抛错/reject 留痕、零帧时官方 reconnect 兜底、连续 3 次 SDK 内部 undefined 上传失败判定帧通道不可用（103 项）
-- `team-rank-sim.js` — 组队榜按组累计、同局幂等、客户端缺 memberProfiles 时回查 players 补昵称（18 项）
+- `team-rank-sim.js` — 组队榜按组累计、同局幂等、客户端缺 memberProfiles 时回查 players 补昵称、默认昵称不覆盖真实昵称（21 项）
 - `profile-restore-sim.js` — 头像昵称数据库恢复：getMyProfile 带回头像昵称 / 冷启动 restoreProfile 注入 / trySilent 不覆盖 / 主动授权覆盖 / 授权按钮常驻不重建（一次点击）/ 建房 needUserInfo:false（29 项）
-- `score-split-sim.js` — 单人/组队战绩口径分离：单人局不动 coop 字段、组队局不动个人最高分、词云照常累计、getMyProfile 两组都返回、结算页状态与组队本局词云合并（21 项）
+- `score-split-sim.js` — 单人/组队战绩口径分离 + 未授权默认身份：单人局不动 coop 字段、组队局不动个人最高分、词云照常累计、默认昵称不覆盖真名/可写进空档案、结算页状态与组队本局词云合并（28 项）
 - `cloud-sync-sim.js` — 云端定帧通道：room.start 直接写定帧基准 / probe 预热与开局通告 / 立即 push 上行 / 连点逐帧顺延 / delay 只能 1~3（1 是安全下限）/ 帧号服务端分配 / 开帧不等 begin（begin 全失败也能开局）/ 连续轮询 / 回合号以服务端为准 / 结算页不重开已结束回合 / 强制云端（transportForced）保证两端同通道 / 旧版云函数协议协商 / 两端确定性一致（86 项）
 
 ---

@@ -12,6 +12,7 @@
  */
 
 let profile = null;          // { nickName, avatarUrl, gender, ... }
+let identity = null;         // 未授权时的默认身份 { nickName, avatarUrl: '', isDefault: true }
 let authButton = null;       // wx.createUserInfoButton 返回的实例（常驻，不销毁）
 let onChange = null;
 let available = false;
@@ -19,6 +20,69 @@ let avatarImage = null;      // 已加载的头像图片对象
 let avatarSrc = '';
 let pendingResolvers = [];   // 等待下一次 onTap 的 requestAuth 调用方
 let unsupportedLogged = false; // 环境不支持时只提示一次，避免切页刷日志;
+
+// 默认身份：用户没点授权时给一个稳定的随机昵称（头像用昵称首字色块，
+// 与排行榜/房间里的无头像渲染一致）。只影响展示，不会覆盖云端的真实昵称。
+const IDENTITY_KEY = 'fanshenme_identity_v1';
+const NAME_ADJ = [
+  '沉默', '固执', '发光', '迷路', '晚风', '霓虹', '量子', '孤独',
+  '透明', '慢热', '电波', '深蓝', '野生', '安静', '失眠', '贪吃'
+];
+const NAME_NOUN = [
+  '旅人', '鲸鱼', '信号', '背包', '诗人', '骰子', '月亮', '键盘',
+  '灯笼', '渡口', '电台', '像素', '猫', '邮差', '蜗牛', '灯笼鱼'
+];
+
+function randomName() {
+  const a = NAME_ADJ[Math.floor(Math.random() * NAME_ADJ.length)];
+  const b = NAME_NOUN[Math.floor(Math.random() * NAME_NOUN.length)];
+  return a + '的' + b;
+}
+
+function readIdentity() {
+  try {
+    const d = wx.getStorageSync(IDENTITY_KEY);
+    if (d && typeof d.nickName === 'string' && d.nickName) {
+      return { nickName: d.nickName.slice(0, 12), avatarUrl: '', isDefault: true, seed: d.seed || '' };
+    }
+  } catch (e) {}
+  return null;
+}
+
+/** 取（或生成并持久化）默认身份；同一台设备每次启动都一样 */
+function getIdentity() {
+  if (identity) return identity;
+  identity = readIdentity();
+  if (!identity) {
+    identity = { nickName: randomName(), avatarUrl: '', isDefault: true, seed: String(Date.now() % 100000) };
+    try { wx.setStorageSync(IDENTITY_KEY, { nickName: identity.nickName, seed: identity.seed }); } catch (e) {}
+    console.log('[userProfile] 生成默认身份', identity.nickName);
+  }
+  return identity;
+}
+
+/** 换一个默认昵称（用户不想授权时可以换个顺眼的） */
+function rerollIdentity() {
+  const next = { nickName: randomName(), avatarUrl: '', isDefault: true, seed: String(Date.now() % 100000) };
+  identity = next;
+  try { wx.setStorageSync(IDENTITY_KEY, { nickName: next.nickName, seed: next.seed }); } catch (e) {}
+  notify('identity');
+  return identity;
+}
+
+/**
+ * 展示用身份：已授权用真实头像昵称，否则用默认身份。
+ * UI / 房间资料 / 结算上报都应该用这个，而不是 getProfile()（后者只代表"已授权"）。
+ */
+function getDisplayProfile() {
+  if (profile && (profile.nickName || profile.avatarUrl)) return profile;
+  return getIdentity();
+}
+
+/** 当前展示的是不是默认身份（未授权） */
+function isDefaultIdentity() {
+  return !(profile && (profile.nickName || profile.avatarUrl));
+}
 
 function getProfile() { return profile; }
 
@@ -189,6 +253,7 @@ function destroyButton() {
 }
 
 module.exports = {
-  getProfile, getAvatarImage, setChangeListener, restoreProfile, trySilent,
+  getProfile, getDisplayProfile, isDefaultIdentity, getIdentity, rerollIdentity,
+  getAvatarImage, setChangeListener, restoreProfile, trySilent,
   ensureButton, requestAuth, showButton, isButtonAvailable, destroyButton
 };

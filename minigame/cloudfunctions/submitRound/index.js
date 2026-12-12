@@ -87,12 +87,14 @@ exports.main = async (event, context) => {
   if (avatarUrl && !/^https:\/\//.test(avatarUrl)) avatarUrl = '';
 
   const pl = await db.collection(COLLECTION.players).where({ _openid: OPENID }).get();
+  const isDefaultName = profile.isDefault === true;
   if (pl.data && pl.data.length) {
     const old = pl.data[0];
     const oldBest = Array.isArray(old.best)
       ? (old.best.length ? Number(old.best[old.best.length - 1]) || 0 : 0)
       : (Number(old.best) || 0);
     const oldCoopBest = Number(old.coopBest) || 0;
+    const oldNick = String(old.nickName || '');
     const patch = { lastPlayAt: now };
     if (isCoop) {
       patch.coopBest = Math.max(oldCoopBest, score);
@@ -105,7 +107,9 @@ exports.main = async (event, context) => {
       patch.totalScore = _.inc(score);
       patch.totalWords = _.inc(words.length);
     }
-    if (nickName) patch.nickName = nickName;
+    // 默认昵称（未授权时客户端生成的随机名）只在库里没名字时才写入，
+    // 绝不覆盖已经授权过的真实昵称（否则换设备/重装会把真名冲掉）。
+    if (nickName && !(isDefaultName && oldNick)) patch.nickName = nickName;
     if (avatarUrl) patch.avatarUrl = avatarUrl;
     await db.collection(COLLECTION.players).doc(old._id).update({ data: patch });
   } else {

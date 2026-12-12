@@ -170,5 +170,17 @@ const rankFn = sandbox.exports.main;
   const aeRow = list2.items.find((x) => x.totalScore === 60);
   ok(aeRow && aeRow.profiles.length === 2, '榜单行能展示两个成员（不再是无名的空行）');
 
+  console.log('[8] 默认昵称不覆盖排行榜里已存在的真实昵称');
+  currentOpenid = 'A';
+  const realName = aeDoc.profiles.A.nickName;
+  const r8 = await rankFn({
+    action: 'report', groupKey: 'A|E', groupMembers: ['A', 'E'],
+    teamScore: 70, matchId: 'ROOM4#2',
+    memberProfiles: { A: { nickName: '默认的猫', isDefault: true } }
+  });
+  ok(r8.ok && r8.counted, '带默认昵称的组队局照常计入总分');
+  ok(aeDoc.profiles.A.nickName === realName, '已存在的真实昵称保持不变（不会被默认名冲掉）');
+  ok(aeDoc.totalScore === 130, '团队总分继续累加（60 + 70）');
+
   console.log('\n[team-rank-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

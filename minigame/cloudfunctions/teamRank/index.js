@@ -22,7 +22,8 @@ function cleanProfile(p) {
     ? p.nickName.replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, 20) : '';
   let avatarUrl = typeof p.avatarUrl === 'string' ? p.avatarUrl.trim().slice(0, 500) : '';
   if (avatarUrl && !/^https:\/\//.test(avatarUrl)) avatarUrl = '';
-  return { nickName, avatarUrl };
+  // 默认昵称（客户端未授权时随机生成）只用于展示，不覆盖真实昵称
+  return { nickName, avatarUrl, isDefault: p.isDefault === true };
 }
 
 exports.main = async (event, context) => {
@@ -86,9 +87,12 @@ exports.main = async (event, context) => {
         updatedAt: now
       };
       Object.keys(profiles).forEach((m) => {
-        if (profiles[m].nickName || profiles[m].avatarUrl) {
-          patch['profiles.' + m] = profiles[m];
-        }
+        const next = profiles[m];
+        if (!next.nickName && !next.avatarUrl) return;
+        // 默认昵称不覆盖已存在的真实昵称
+        const cur = (doc.profiles && doc.profiles[m]) || {};
+        if (next.isDefault && cur.nickName && !cur.isDefault) return;
+        patch['profiles.' + m] = next;
       });
       await db.collection(TEAM).doc(doc._id).update({ data: patch });
       return { ok: true, counted: true, totalScore: oldScore + teamScore };

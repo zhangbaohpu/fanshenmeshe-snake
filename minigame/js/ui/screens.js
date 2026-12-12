@@ -50,28 +50,30 @@ function drawAvatar(x, y, r, profile, fallbackChar) {
 function renderUserBadge(app) {
   const ctx = D.getCtx();
   const b = USER_BOX;
-  const p = UserProfile.getProfile();
+  // 未授权也给一套默认身份（随机昵称 + 首字头像），不再是「授权头像昵称」的空白态
+  const p = UserProfile.getDisplayProfile ? UserProfile.getDisplayProfile() : UserProfile.getProfile();
+  const isDefault = UserProfile.isDefaultIdentity ? UserProfile.isDefaultIdentity() : !p;
   const cx = b.x + 22, cy = b.y + 23, r = 18;
 
   ctx.save();
-  // 未授权时加粉色呼吸描边强调；已授权（含云端恢复）时用低对比边框，仍可点击更新
+  // 默认身份时加粉色呼吸描边强调（提示可以点一下设置真实头像）；已授权用低对比边框
   D.rr(b.x, b.y, b.w, b.h, 23);
-  ctx.fillStyle = p ? 'rgba(34,211,238,.04)' : 'rgba(244,114,182,.06)'; ctx.fill();
-  ctx.strokeStyle = p ? 'rgba(34,211,238,.28)' : 'rgba(244,114,182,.55)';
+  ctx.fillStyle = isDefault ? 'rgba(244,114,182,.06)' : 'rgba(34,211,238,.04)'; ctx.fill();
+  ctx.strokeStyle = isDefault ? 'rgba(244,114,182,.55)' : 'rgba(34,211,238,.28)';
   ctx.lineWidth = 1; ctx.stroke();
   // 头像：有图贴图，无图用昵称首字（统一走缓存 + 兜底）
   drawAvatar(cx, cy, r, p || {}, '人');
   ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.strokeStyle = p ? 'rgba(34,211,238,.7)' : 'rgba(244,114,182,.7)';
+  ctx.strokeStyle = isDefault ? 'rgba(244,114,182,.7)' : 'rgba(34,211,238,.7)';
   ctx.lineWidth = 1; ctx.stroke(); ctx.restore();
 
-  const name = p && p.nickName ? p.nickName : '授权头像昵称';
+  const name = p && p.nickName ? p.nickName : '访客';
   let label = name;
   if (label.length > 6) label = label.slice(0, 6) + '…';
-  D.text(label, b.x + 46, cy - 5, { size: 11, color: p ? N.white : C.magenta, baseline: 'middle' });
-  // 已授权也提示「点击更新」，用户可随时重新授权覆盖头像昵称
-  D.mono(p ? '点击更新' : '点此登录', b.x + 46, cy + 10,
-    { size: 8, color: p ? C.muted : C.magenta, baseline: 'middle' });
+  D.text(label, b.x + 46, cy - 5, { size: 11, color: isDefault ? N.white : N.white, baseline: 'middle' });
+  // 未授权 = 「默认昵称 · 点此设置」；已授权 = 「点击更新」（可重新授权覆盖）
+  D.mono(isDefault ? '默认昵称 · 点此设置' : '点击更新', b.x + 46, cy + 10,
+    { size: 8, color: isDefault ? C.magenta : C.muted, baseline: 'middle' });
   ctx.restore();
 
   // 始终注册点击热区：未授权=首次授权，已授权（含云端恢复）=点击更新覆盖
