@@ -46,6 +46,7 @@
 - **一方淘汰 = 观战，不进结算**：确定性逻辑层只在**两人都淘汰**时结算（`players.every(!alive)`，测试锁定）；UI 补上旁观态 —— 棋盘半透明遮罩 `SPECTATING / 你已淘汰 · 观战中`、方向键变灰且不再注册热区、底部提示改成「两人都淘汰才会结算」；队友淘汰时给存活方显示「队友已淘汰 · 你独自继续」并 toast。新增 `onEliminated` 事件区分「我 / 队友」
 - **再来一局 / 暂停 / 重置**：结算页「再来一局」不再卡「双方都要点准备」（ready 只管第一局；rematch 直接开新回合），点击立即 toast「正在开下一局…」，任何异常都会兜底 toast（旧实现是 fire-and-forget，早退或异常表现为「点了没反应」）；开局面按**房间成员数**校验队友是否还在（不再依赖可能过期的 `peerId`）。暂停/继续/重置仍走房主控制帧，两端同帧生效。**帧同步通道的再来一局**：`endGame`/`onGameEnd` 现在会清掉上一局的 `serverStarted / receivedFrames / 帧缓冲`，并在新回合先调官方 `restart()` 再 `startGame()` —— 旧实现残留的 `serverStarted` 会让新回合被「服务端已在下帧」短路，SDK 根本没为新局开局（真机表现：`calls:1 srv:1 recv:340 frame:0 step:0`，画面完全不动）
 - **未授权也有身份**：没点头像昵称授权时自动生成**随机昵称**（如「沉默的鲸鱼」，按设备持久化）+ 首字色块头像，右上角徽章显示「默认昵称 · 点此设置」，数据中心可「换个昵称」；上报云端时带 `isDefault` 标记 —— 默认名只写进空档案（新玩家上榜不再空白），**不会覆盖已授权的真实昵称**（`submitRound` 与 `teamRank` 双向守护）
+- **分享邀请加入房间**：房间页（房主）点「邀请好友加入 ↗」→ `wx.shareAppMessage({ query: 'room=<码>' })`；对方点卡片进入时由 `parseRoomQuery` 校验（长度 + 字符集，脏参数直接忽略）并 `inviteToRoom`：切到双人大厅、把 5 位房号填进输入框、600ms 后自动加入（失败会 toast 原因，房号仍可手动重试）。冷启动读 `getLaunchOptionsSync`，后台点卡片读 `onShow`；已在房间 / 单人局进行中不打断，只提示邀请码。启动时 `showShareMenu` 打开右上角转发菜单
 - **单人 / 组队战绩分开记**：`players.best/totalGames/totalScore/totalWords` **只统计单人**（个人榜、个人最高分）；组队另记 `coopBest/coopGames/coopScore/coopWords`，只作个人在组队里的明细，计入组队榜而不污染个人最高分。本地存档、数据中心、结算页同口径（组队结算显示 `COOP BEST`）
 - **结算落库可观测 + 组队榜修正**：结算页直接显示「云存档 / 组队榜」上报状态与失败原因（不再靠猜「词云空、榜单空」）；`submitRound` 的 `word_stats` 改为**并行写入**（旧实现一条词一次串行 await，词多时会被云函数超时砍在半路 → 词云空）；组队记录在结算时用房间状态**补齐 groupKey/成员**（队友由 probe 抢先起局时可能缺），成员资料按 openid 传，`teamRank` 缺档案时回查 `players` 补昵称头像；上报后 `await` 再刷新榜单
 - **头像昵称数据库恢复（删掉小游戏重进不用重新授权）**：授权资料存于云端 `players` 集合（`updateProfile` 写入），但 `getMyProfile` 原只返回统计、丢了头像昵称，`userProfile.profile` 又是内存变量——冷启动必空，界面只能显示「授权头像昵称」。修复：`getMyProfile` 带回 `nickName/avatarUrl` → 启动 `refreshData()` 云端成功后调 `UserProfile.restoreProfile()` 注入内存并显示；`trySilent` 异步回调不覆盖云端真实资料。上层按 `source` 区分：`auth/silent` 才回写云端，`cloud-restore/avatar` 仅刷新显示不重复上报。右上角热区始终注册，已授权显示「点击更新」，用户可随时主动重新授权覆盖云端旧资料
@@ -151,7 +152,7 @@ for f in .test/*.js; do case "$f" in .test/_*) continue;; esac; node "$f" || bre
 29 套测试（`_` 开头的是手动探针，不进回归），重点：
 - `lockstep-determinism-sim.js` — 两端喂相同输入 → 逐帧状态完全一致（确定性根基）；掉头基准是「已生效方向」而非待生效方向（27 项）
 - `coop-game-sim.js` / `coop-multi-food-sim.js` — 双人玩法：吃词/全灭结算/各自记录/多词；一方淘汰不结算（旁观）、连点不反向自杀（29 项）
-- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译 + 再来一局不卡准备/不静默失败（78 项）
+- `room-sync-sim.js` — 房间云函数全流程 + 帧同步架构/房主权限断言 + 帧同步登录失败可重试/错误翻译 + 再来一局不卡准备/不静默失败 + 分享邀请进房（86 项）
 - `coop-control-sim.js` — 房主暂停/继续/重置控制帧跨端一致 + 队友伪造拒绝（11 项）
 - `ready-state-sim.js` — 准备状态同步：getRoomInfo 解包 / role 顺序归一 / myReady 按 clientId / 延迟回拉与轮询刷新（22 项）
 - `frame-start-sim.js` — 开局帧驱动：START 带 round 透传 / 立即 startGame 不等云函数 / 心跳上传 / 收帧阈值与逻辑消费（17 项）

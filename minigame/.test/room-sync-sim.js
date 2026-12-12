@@ -274,5 +274,21 @@ const roomFn = sandbox.exports.main;
   ok(/obj\.c === CTRL\.PAUSE/.test(coopSrc2) && /doReset/.test(coopSrc2),
     '玩法层处理 PAUSE/RESUME/RESET 控制帧');
 
+  console.log('[10] 分享邀请加入房间');
+  ok(/wx\.shareAppMessage/.test(main) && /query: 'room=' \+ code/.test(main),
+    '房间页分享带 query.room（对方点卡片直接进房）');
+  ok(/function parseRoomQuery/.test(main) && /getLaunchOptionsSync/.test(main) &&
+     /wx\.onShow/.test(main),
+    '启动 / 热启动都会解析分享参数（冷启动 + 后台点卡片）');
+  ok(/function inviteToRoom/.test(main) && /joinRoom\(\)/.test(main),
+    '收到邀请后切到双人大厅、填好房号并自动加入');
+  ok(/CFG\.ROOM\.codeLength/.test(main) && /CFG\.ROOM\.chars\.indexOf/.test(main),
+    '分享房号做长度与字符集校验，脏参数不会把玩家导去不存在的房');
+  ok(/case 'roomInvite'/.test(main) && /shareRoom\(\)/.test(main), '「邀请好友」按钮已接线');
+  ok(/app\.screen === 'game' && !app\.netMode/.test(main),
+    '单人局进行中收到邀请不打断，只记下房号（回大厅可加入）');
+  ok(/D\.button\('roomInvite'/.test(screens), '房间页渲染「邀请好友加入」按钮');
+  ok(/showShareMenu/.test(main), '开启右上角转发菜单');
+
   console.log('\n[room-sync-sim] 全部通过，共 ' + pass + ' 项');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -251,7 +251,7 @@ function renderRoom(app) {
       { size: 10, color: C.muted, align: 'center' });
     return;
   }
-  pageHead('roomBack', '退出房间', 'NETWORK LINK // 房间连接', '联机房间', '把房间号发给队友，两台手机一起玩');
+  pageHead('roomBack', '退出房间', 'NETWORK LINK // 房间连接', '联机房间', '点「邀请好友加入」把房间分享给队友');
 
   // 房间号显示
   D.panel(20, 174, 350, 118, {
@@ -287,12 +287,22 @@ function renderRoom(app) {
   }
   D.mono('双方准备后房主开始 · 房主独占暂停/重置 · 双方均可退出房间', D.LOGICAL_W / 2, 476,
     { size: 9, color: C.muted, align: 'center' });
+  // 邀请好友：分享卡片带 query.room，对方点开直接进房（房主才有意义，队友已占满房间）
+  if (hostMe) {
+    D.button('roomInvite', '邀请好友加入  ↗', 20, 496, 350, 42,
+      { primary: true, size: 12 });
+    D.mono('分享给微信好友，对方点卡片会自动进这间房', D.LOGICAL_W / 2, 552,
+      { size: 9, color: C.muted, align: 'center' });
+  } else {
+    D.mono(app.peerId ? '队友已就位 · 等房主开始游戏' : '等待房主开始游戏', D.LOGICAL_W / 2, 516,
+      { size: 10, color: C.muted, align: 'center' });
+  }
   // 状态刷新：即便 watch 权限异常，也能手动触发云函数轮询
-  D.button('roomRefresh', '刷新连接状态', 20, 500, 350, 32, { size: 10, radius: 4 });
+  D.button('roomRefresh', '刷新连接状态', 20, 566, 350, 32, { size: 10, radius: 4 });
   const named = !!(app.roomProfiles && (app.roomProfiles.host || app.roomProfiles.guest) &&
     ((app.roomProfiles.host && app.roomProfiles.host.nickName) || (app.roomProfiles.guest && app.roomProfiles.guest.nickName)));
-  D.mono(named ? '已显示双方授权头像昵称 · 房主青 / 队友品红' : '回首页点右上角头像可授权，昵称将同步给队友',
-    20, 540, { size: 9, color: 'rgba(124,138,165,.7)' });
+  D.mono(named ? '已显示双方头像昵称 · 房主青 / 队友品红' : '回首页点右上角头像可授权，昵称将同步给队友',
+    20, 614, { size: 9, color: 'rgba(124,138,165,.7)' });
 }
 
 function memberRow(x, y, who, role, color, filled, profile, ready) {

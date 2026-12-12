@@ -63,6 +63,7 @@ const app = {
   cloudLastSyncOk: null,
   cloudLastSyncError: '',
   teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
+  inviteRoom: null,         // 分享卡片带来的房间号（query.room）
   openDataReady: false,
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
   lockstepReady: false,    // 当前传输是否就绪
@@ -182,8 +183,93 @@ async function start() {
   // 帧同步服务：登录后即可建/加帧同步房间（双人联机唯一通道）。
   await initLockstep();
 
+  // 分享邀请：开启转发菜单 + 处理「从分享卡片进来」的房间号
+  enableShare();
+  handleLaunchInvite();
+
   lastTs = 0;
   requestAnimationFrame(loop);
+}
+
+/** 打开右上角「转发」菜单（小游戏里主动分享走 wx.shareAppMessage） */
+function enableShare() {
+  if (typeof wx === 'undefined') return;
+  try {
+    if (typeof wx.showShareMenu === 'function') {
+      wx.showShareMenu({ withShareTicket: false, menus: ['shareAppMessage'] });
+    }
+  } catch (e) { console.warn('[main] showShareMenu 失败', e); }
+}
+
+/**
+ * 解析分享卡片带进来的房间号（query.room=ABCDE）。
+ * 只接受长度正确、字符集内的码，避免脏参数把玩家导到一个不存在的房间。
+ */
+function parseRoomQuery(q) {
+  if (!q) return '';
+  const raw = String(q.room || q.roomCode || q.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (raw.length !== CFG.ROOM.codeLength) return '';
+  for (let i = 0; i < raw.length; i++) {
+    if (CFG.ROOM.chars.indexOf(raw.charAt(i)) < 0) return '';
+  }
+  return raw;
+}
+
+/** 启动/热启动时读取分享参数并进入房间流程 */
+function handleLaunchInvite() {
+  if (typeof wx === 'undefined') return;
+  let code = '';
+  try {
+    if (typeof wx.getLaunchOptionsSync === 'function') {
+      code = parseRoomQuery((wx.getLaunchOptionsSync() || {}).query);
+    }
+  } catch (e) {}
+  if (!code) {
+    try {
+      if (typeof wx.getEnterOptionsSync === 'function') {
+        code = parseRoomQuery((wx.getEnterOptionsSync() || {}).query);
+      }
+    } catch (e) {}
+  }
+  if (code) { inviteToRoom(code, 'launch'); return; }
+  // 小游戏可能一直在后台：点分享卡片再次进入时走 onShow
+  try {
+    if (typeof wx.onShow === 'function') {
+      wx.onShow((res) => {
+        const c = parseRoomQuery(res && res.query);
+        if (c) inviteToRoom(c, 'show');
+      });
+    }
+  } catch (e) {}
+}
+
+/**
+ * 收到邀请：切到双人大厅、填入房间号并自动尝试加入。
+ * 已经在房间/对局里就不打断，只提示房间号。
+ */
+function inviteToRoom(code, from) {
+  if (!code) return;
+  if (!app.cloud) { toast('云开发未开启，无法加入房间 ' + code); return; }
+  if (app.roomCode) { toast('你已在房间 ' + app.roomCode + '（邀请码 ' + code + '）'); return; }
+  // 单人局进行中：不要静默打断，把房号记下来，回大厅后可加入
+  if (app.screen === 'game' && !app.netMode) {
+    app.roomInput = code;
+    app.inviteRoom = code;
+    toast('好友邀请：房间 ' + code + '（本局结束后可加入）');
+    return;
+  }
+  app.mode = 'team';
+  app.roomInput = code;
+  app.inviteRoom = code;
+  if (app.screen !== 'lobby' && app.screen !== 'room') switchScreen('lobby');
+  toast('好友邀请你加入房间 ' + code);
+  console.log('[main] 收到房间邀请 room=' + code + ' from=' + from);
+  // 让大厅先渲染出新填的房号，再自动加入；失败会 toast，房号仍留在输入框里可重试
+  setTimeout(() => {
+    if (app.roomInput !== code) return;
+    if (app.roomCode) return;
+    joinRoom();
+  }, 600);
 }
 
 /**
@@ -898,6 +984,8 @@ function handleTap(tx, ty) {
       leaveRoom(); switchScreen('lobby'); break;
     case 'roomRefresh':
       pollRoom(app.roomCode); toast('已刷新连接状态'); break;
+    case 'roomInvite':
+      shareRoom(); break;
     case 'teamRankRefresh':
       // 榜单页手动刷新（上报是异步的，刚打完一局时列表可能还没拉到）
       refreshData().then(() => toast('榜单已刷新')).catch(() => toast('刷新失败，请检查网络'));
@@ -1755,6 +1843,29 @@ function syncMyRoomProfile() {
   app.cloud.updateRoomProfile(app.roomCode, p)
     .then((res) => { if (res && res.ok) console.log('[main] 房间资料已同步', res.field); })
     .catch((e) => console.warn('[main] 房间资料同步失败', e));
+}
+
+/**
+ * 把房间号分享给微信好友：对方点卡片会带着 query.room 直接进房（见 handleLaunchInvite）。
+ * 小游戏的主动分享必须由用户手势触发，所以只能在按钮里调用。
+ */
+function shareRoom() {
+  if (!app.roomCode) { toast('房间还没创建好'); return; }
+  const code = app.roomCode;
+  if (typeof wx === 'undefined' || typeof wx.shareAppMessage !== 'function') {
+    toast('当前环境不支持分享，请把房间号 ' + code + ' 发给好友');
+    return;
+  }
+  try {
+    wx.shareAppMessage({
+      title: '我在「烦什么蛇」开了房间 ' + code + '，进来一起双人刷词！',
+      query: 'room=' + code
+    });
+    toast('已发起分享 · 房间号 ' + code);
+  } catch (e) {
+    console.warn('[main] 分享失败', e);
+    toast('分享失败，请把房间号 ' + code + ' 发给好友');
+  }
 }
 
 /** 只刷新排行榜数据，不打断当前界面 */
