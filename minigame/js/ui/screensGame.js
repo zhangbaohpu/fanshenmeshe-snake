@@ -121,9 +121,11 @@ function renderGame(app) {
   }
 
   // 方向键（单手，方向盘布局）。淘汰后变灰且不再接收点击（旁观模式）
+  // 尺寸放大：真机单手操作时 46px 偏小、容易点空（尤其拇指按在边缘）。
+  // 58px + 6px 间距 = 盘面 186px，仍在暂停/重置按钮之间（左 96 / 右 294）以内。
   const padY = boardY + 336;
   const cx = W / 2;
-  const bs = 46, gap = 4;
+  const bs = 58, gap = 6;
   const accent = app.netMode && app.myRole === 'guest' ? CFG.COLOR.magenta : CFG.COLOR.cyan;
   const padDisabled = spectating;
   dpadBtn('dirUp', '↑', cx - bs / 2, padY, bs, 0, -1, accent, padDisabled);
@@ -133,8 +135,8 @@ function renderGame(app) {
 
   // 房主独占开始/暂停/重置；队友只有方向键 + 退出房间
   if (!app.netMode || app.myRole === 'host') {
-    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, padY + 20, 76, 38, { size: 10 });
-    D.button('restart', '重置', W - 96, padY + 20, 76, 38, { size: 10 });
+    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, padY + (bs + gap) + 10, 76, 38, { size: 10 });
+    D.button('restart', '重置', W - 96, padY + (bs + gap) + 10, 76, 38, { size: 10 });
   }
 
   // 连击提示
@@ -146,7 +148,7 @@ function renderGame(app) {
     ? '你已淘汰 · 观战中（两人都淘汰才会结算）'
     : (app.netMode
       ? (app.myRole === 'host' ? '房主可暂停/重置 · 队友只控自己的蛇' : '你只控制自己的蛇 · 暂停/重置由房主操作')
-      : '滑动棋盘或点方向键控制'), W / 2, padY + 160,
+      : '滑动棋盘或点方向键控制'), W / 2, padY + 200,
   { size: 9, color: spectating ? CFG.COLOR.amber : CFG.COLOR.muted, align: 'center' });
 
   // 联机诊断条：预览模式没有调试器，把帧通道状态直接画出来，截图即可判断卡在哪一环。
@@ -196,8 +198,8 @@ function renderNetDiag(app, W, padY) {
     ' rcn:' + (ls && ls.reconnecting ? '1' : '0') +
     ' bc:' + bc + ' bind:' + bindFail + ' ' + plat +
     ' tr:' + (ls && ls.transport === 'cloud' ? 'cloud' : 'ls');
-  D.mono(line1, W / 2, padY + 176, { size: 8, color: C.muted, align: 'center' });
-  D.mono(line2, W / 2, padY + 188, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
+  D.mono(line1, W / 2, padY + 216, { size: 8, color: C.muted, align: 'center' });
+  D.mono(line2, W / 2, padY + 228, { size: 8, color: bindFail ? C.magenta : C.muted, align: 'center' });
   // 上行诊断：up=上传成功/失败次数（失败=服务端会判定本机离线并停止推帧）；
   // lg/dc=是否已被登出/断线（帧通道掉了但房间信息仍能读到，正是 recv 恒 0 的形态）。
   const upOk = ls ? (ls.uploadOkCount || 0) : 0;
@@ -207,7 +209,7 @@ function renderNetDiag(app, W, padY) {
   const line3 = '    up:' + upOk + '/' + upFail + ' lg:' + lg + ' dc:' + dc +
     ' rc:' + (ls ? (ls.noFrameRecoverCount || 0) : '-') +
     ' brk:' + (ls ? (ls.frameChannelBroken ? '1' : '0') : '-');
-  D.mono(line3, W / 2, padY + 200,
+  D.mono(line3, W / 2, padY + 240,
     { size: 8, color: (upFail || lg === '1' || dc === '1') ? C.magenta : C.muted, align: 'center' });
   // 云端定帧中转专属：to=云端当前帧 / lat=轮询往返 / pf=轮询失败次数
   // fps=实测收帧速率（掉到 2 以下说明云函数或网络吃紧）/ in=输入延迟帧数 /
@@ -217,14 +219,14 @@ function renderNetDiag(app, W, padY) {
       ' lat:' + (ls.latencyMs || 0) + 'ms pf:' + (ls.pollFailCount || 0) +
       ' tick:' + (ls.frameMs || 0) + ' fps:' + (ls.framesPerSec || 0) +
       ' in:' + (ls.inputDelay || 0) + ' fst:' + (ls.firstFrameMs || 0);
-    D.mono(line4, W / 2, padY + 212,
+    D.mono(line4, W / 2, padY + 252,
       { size: 8, color: (ls.pollFailCount || 0) > 0 ? C.magenta : C.muted, align: 'center' });
     const line5 = '    probe:' + (ls.probeCount || 0) +
       ' begin:' + (ls.beginOkCount || 0) + '/' + (ls.beginFailCount || 0) +
       ' pend:' + (ls.pendingCount || 0) + ' rnd:' + (ls.roundChangedCount || 0) +
       ((ls.lastProbeErr || ls.lastBeginErr)
         ? ' err:' + String(ls.lastProbeErr || ls.lastBeginErr).slice(0, 46) : '');
-    D.mono(line5, W / 2, padY + 224,
+    D.mono(line5, W / 2, padY + 264,
       { size: 8, color: (ls.beginFailCount || ls.lastProbeErr) ? C.magenta : C.muted, align: 'center' });
   }
   const sdkErr = (ls && ls.lockStepError) || '';
@@ -297,7 +299,7 @@ function dpadBtn(id, label, x, y, s, dx, dy, accent, disabled) {
   D.rr(x, y, s, s, 7); c.stroke();
   c.restore();
   D.text(label, x + s / 2, y + s / 2 + 1,
-    { size: 19, weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
+    { size: Math.round(s * 0.42), weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
   // 淘汰（旁观）时不再注册热区，点了也不会误触
   if (!disabled) D.hit(id, x, y, s, s, { x: dx, y: dy });
 }
