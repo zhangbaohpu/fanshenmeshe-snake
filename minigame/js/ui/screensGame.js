@@ -73,23 +73,28 @@ function renderGame(app) {
   }
 
   // ===== 自适应布局 =====
-  // 逻辑高度由设备算出来（见 draw.init 的 LOGICAL_H），先把 HUD 与底部（方向盘/提示/诊断）
-  // 的高度扣掉，**剩下的高度全部给棋盘**。旧实现棋盘写死 320 且整体按 844 缩放到 0.87，
-  // 高屏手机上会空出一大截。
+  // 棋盘、方向盘、暂停/重置 共用同两条竖线（contentX .. contentX+contentW），
+  // 视觉上「棋盘框和按钮两边对齐」。逻辑高度来自 draw.init()（按设备算）。
   const H = D.LOGICAL_H;
-  const hudH = 48;
-  const hudY = app.netMode ? 88 : 56;
+  const contentX = 20;
+  const contentW = W - 40;                 // 350：棋盘两边 = 暂停左 / 重置右
+  const hudH = 44;
+  const hudY = app.netMode ? 90 : 56;
   RB.drawHud(st.score, app.profile.best, st.level, hudY, hudH);
 
-  // 椭圆方向键：上下=竖椭圆、左右=横椭圆（长轴朝各自方向延伸）
-  const padBtnH = 58, padBtnW = 46, padGap = 6;
-  const padTotalH = padBtnH * 2 + padBtnW + padGap * 2;   // 174
-  const hintH = 14;
-  const diagH = app.netMode ? 40 : 0;
-  const boardTop = hudY + hudH + 8;
-  const boardMax = Math.min(W - 16, 400);
-  const boardSize = Math.max(248, Math.min(boardMax,
-    H - boardTop - padTotalH - hintH - diagH - 26));
+  // 诊断条只在「真的出问题」时显示（收不到帧 / 有错误 / 打开了诊断开关），
+  // 正常游玩时不占垂直空间，把高度让给棋盘和方向盘。
+  const diagOn = app.netMode && needDiag(app);
+  const diagH = diagOn ? 44 : 0;
+  const hintH = 12;
+  const boardTop = hudY + hudH + 6;
+
+  // 高度分配：优先保方向盘的最小高度，剩下的全给棋盘（上限 = 内容宽度）。
+  // reserve 里含「棋盘与方向盘之间的 10px 间隙 + 底部留白」，否则提示行会压到左下角版本号。
+  const padMinH = 150, padMaxH = 232, padGap = 6;
+  const availH = H - boardTop - hintH - diagH - 24 - 10;
+  let boardSize = Math.max(240, Math.min(contentW, availH - padMinH));
+  const padTotalH = Math.min(padMaxH, Math.max(padMinH, availH - boardSize));
   const boardX = (W - boardSize) / 2;
   const boardCY = boardTop + boardSize / 2;
   RB.drawBoard(st, app.particles, { x: boardX, y: boardTop, size: boardSize });
@@ -137,25 +142,33 @@ function renderGame(app) {
     }
   }
 
-  // 方向键（单手方向盘布局）：上下竖椭圆、左右横椭圆，长轴朝对应方向
+  // 方向键（单手方向盘布局）：上下竖椭圆、左右横椭圆，长轴朝对应方向。
+  // 中间的「←/→」一行横跨整块内容宽度（contentX .. contentX+contentW），
+  // 与棋盘框两边严格对齐；↑/↓ 落在中间列。
   const padY = boardTop + boardSize + 10;
   const cx = W / 2;
   const accent = app.netMode && app.myRole === 'guest' ? CFG.COLOR.magenta : CFG.COLOR.cyan;
   const padDisabled = spectating;
-  const upCY = padY + padBtnH / 2;
-  const midCY = padY + padBtnH + padGap + padBtnW / 2;
-  const downCY = padY + padBtnH + padGap + padBtnW + padGap + padBtnH / 2;
-  dpadBtn('dirUp', '↑', cx, upCY, padBtnW / 2, padBtnH / 2, 0, -1, accent, padDisabled);
-  dpadBtn('dirDown', '↓', cx, downCY, padBtnW / 2, padBtnH / 2, 0, 1, accent, padDisabled);
-  dpadBtn('dirLeft', '←', cx - padBtnW / 2 - padGap - padBtnH / 2, midCY,
-    padBtnH / 2, padBtnW / 2, -1, 0, accent, padDisabled);
-  dpadBtn('dirRight', '→', cx + padBtnW / 2 + padGap + padBtnH / 2, midCY,
-    padBtnH / 2, padBtnW / 2, 1, 0, accent, padDisabled);
+  const midH = Math.round(padTotalH * 0.28);                        // 左右键高度
+  const upH = Math.round((padTotalH - midH - padGap * 2) / 2);      // 上下键高度
+  const upW = 62;                                                   // 上下键宽度
+  const sideW = (contentW - upW) / 2 - padGap;                      // 左右键宽度（贴住内容两边）
+  const upCY = padY + upH / 2;
+  const midCY = padY + upH + padGap + midH / 2;
+  const downCY = padY + upH + padGap + midH + padGap + upH / 2;
+  const flash = (id) => !!(app.padPressed === id && Date.now() < (app.padPressedUntil || 0));
+  dpadBtn('dirUp', '↑', cx, upCY, upW / 2, upH / 2, 0, -1, accent, padDisabled, flash('dirUp'));
+  dpadBtn('dirDown', '↓', cx, downCY, upW / 2, upH / 2, 0, 1, accent, padDisabled, flash('dirDown'));
+  dpadBtn('dirLeft', '←', contentX + sideW / 2, midCY,
+    sideW / 2, midH / 2, -1, 0, accent, padDisabled, flash('dirLeft'));
+  dpadBtn('dirRight', '→', contentX + contentW - sideW / 2, midCY,
+    sideW / 2, midH / 2, 1, 0, accent, padDisabled, flash('dirRight'));
 
-  // 房主独占开始/暂停/重置；暂停/重置与「向上」键**保持水平**（同一垂直中心）
+  // 房主独占开始/暂停/重置；暂停/重置与「向上」键**保持水平**（同一垂直中心），
+  // 左右分别贴住内容两边的竖线（和棋盘框对齐）
   if (!app.netMode || app.myRole === 'host') {
-    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', 20, upCY - 19, 78, 38, { size: 10 });
-    D.button('restart', '重置', W - 98, upCY - 19, 78, 38, { size: 10 });
+    D.button(st.paused ? 'resume' : 'pause', st.paused ? '继续' : '暂停', contentX, upCY - 19, 78, 38, { size: 10 });
+    D.button('restart', '重置', contentX + contentW - 78, upCY - 19, 78, 38, { size: 10 });
   }
 
   // 连击提示
@@ -170,8 +183,28 @@ function renderGame(app) {
       : '滑动棋盘或点方向键控制'), W / 2, padY + padTotalH + 12,
   { size: 9, color: spectating ? CFG.COLOR.amber : C.muted, align: 'center' });
 
-  // 联机诊断条：预览模式没有调试器，把帧通道状态直接画出来，截图即可判断卡在哪一环。
-  if (app.netMode) renderNetDiag(app, W, padY + padTotalH + 26);
+  // 联机诊断条：只在异常时显示（见 needDiag），正常游玩不占空间。
+  if (diagOn) renderNetDiag(app, W, padY + padTotalH + 24);
+}
+
+/**
+ * 是否需要显示联机诊断条。
+ * 正常对局（在收帧、无错误）就不显示，把垂直空间让给棋盘和方向盘；
+ * 一旦出现「收不到帧 / 启动失败 / 上传失败 / 断线」就自动冒出来。
+ * 想常显：点左下角版本号切换 app.diagAlways。
+ */
+function needDiag(app) {
+  if (app.diagAlways) return true;
+  const ls = app.lockstep && typeof app.lockstep.getState === 'function' ? app.lockstep.getState() : null;
+  if (!ls) return true;
+  if (!ls.receivedFrames) return true;                       // 一帧都还没收到
+  if (ls.lockStepError || ls.startFailText || ls.frameChannelBroken) return true;
+  if (ls.bindErrors && ls.bindErrors.length) return true;
+  if (ls.uploadFailCount > 0) return true;
+  if (ls.isLogout || ls.isDisconnect) return true;
+  const s = app.state || {};
+  if (s.started && !s.paused && !s.over && !ls.frameStart) return true;
+  return false;
 }
 
 /** 诊断状态：ready / startGame / 收到帧数 / 本地步数 / 成员数，定位「不动」卡在哪一环 */
@@ -304,28 +337,67 @@ function renderNetDiag(app, W, baseY) {
 }
 
 /**
- * 椭圆方向键（中心点 + 半径）。
+ * 椭圆方向键（中心点 + 半径），带立体键帽质感：
+ *   1) 底部厚度层（下移 5px 的深色椭圆）—— 让按键像"浮"在面板上；
+ *   2) 主体：左上亮→右下暗的线性渐变；
+ *   3) 顶部高光弧（白色半透明）+ 外发光描边；
+ *   4) 按下时（pressed）整体提亮并下压 2px，模拟键帽被按下去。
  * 长轴朝各自方向延伸：↑↓ 是竖椭圆（rx<ry），←→ 是横椭圆（rx>ry）。
  */
-function dpadBtn(id, label, cx, cy, rx, ry, dx, dy, accent, disabled) {
+function dpadBtn(id, label, cx, cy, rx, ry, dx, dy, accent, disabled, pressed) {
   const c = ctx();
   const col = disabled ? 'rgba(124,138,165,.35)' : accent;
-  const g = c.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
-  g.addColorStop(0, disabled ? 'rgba(124,138,165,.10)' : 'rgba(34,211,238,.18)');
-  g.addColorStop(1, 'rgba(9,14,26,.96)');
+  const off = pressed ? 2 : 0;          // 按下：整体下压 2px
+  const depth = pressed ? 3 : 5;        // 厚度（阴影层偏移）
+
   c.save();
+  // 1) 底部厚度 / 投影
   c.beginPath();
-  c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+  c.ellipse(cx, cy + depth, rx, ry, 0, 0, Math.PI * 2);
+  c.fillStyle = 'rgba(2,4,10,.72)';
+  c.shadowColor = col;
+  c.shadowBlur = disabled ? 0 : (pressed ? 6 : 16);
+  c.fill();
+  c.shadowBlur = 0;
+
+  // 2) 主体渐变（左上亮、右下暗）
+  const g = c.createLinearGradient(cx - rx, cy - ry + off, cx + rx, cy + ry + off);
+  if (disabled) {
+    g.addColorStop(0, 'rgba(90,100,120,.35)');
+    g.addColorStop(0.5, 'rgba(30,40,58,.92)');
+    g.addColorStop(1, 'rgba(12,16,28,.98)');
+  } else if (pressed) {
+    g.addColorStop(0, 'rgba(226,246,255,.92)');
+    g.addColorStop(0.45, 'rgba(120,220,240,.85)');
+    g.addColorStop(1, 'rgba(24,120,150,.9)');
+  } else {
+    g.addColorStop(0, 'rgba(120,210,235,.42)');
+    g.addColorStop(0.45, 'rgba(34,120,150,.35)');
+    g.addColorStop(1, 'rgba(10,16,30,.98)');
+  }
+  c.beginPath();
+  c.ellipse(cx, cy + off, rx, ry, 0, 0, Math.PI * 2);
   c.fillStyle = g;
   c.fill();
-  c.strokeStyle = col;
-  c.lineWidth = 1.4;
+
+  // 3) 霓虹描边 + 外发光
+  c.strokeStyle = pressed ? '#FFFFFF' : col;
+  c.lineWidth = pressed ? 2 : 1.6;
   c.shadowColor = col;
-  c.shadowBlur = disabled ? 0 : 12;
+  c.shadowBlur = disabled ? 0 : (pressed ? 20 : 12);
+  c.stroke();
+  c.shadowBlur = 0;
+
+  // 4) 顶部高光弧（只在椭圆上沿，制造弧形立体感）
+  c.beginPath();
+  c.ellipse(cx, cy + off, rx * 0.84, ry * 0.84, 0, Math.PI * 1.12, Math.PI * 1.88);
+  c.strokeStyle = disabled ? 'rgba(255,255,255,.10)' : 'rgba(255,255,255,.50)';
+  c.lineWidth = 1.4;
   c.stroke();
   c.restore();
-  D.text(label, cx, cy + 1,
-    { size: Math.round(Math.min(rx, ry) * 0.95), weight: '700', color: col, align: 'center', baseline: 'middle', glow: col, blur: disabled ? 0 : 8 });
+
+  D.text(label, cx, cy + 1 + off,
+    { size: Math.round(Math.min(rx, ry) * 0.9), weight: '700', color: pressed ? '#08131F' : col, align: 'center', baseline: 'middle', glow: disabled || pressed ? '' : col, blur: disabled || pressed ? 0 : 8 });
   // 淘汰（旁观）时不再注册热区，点了也不会误触
   if (!disabled) D.hit(id, cx - rx, cy - ry, rx * 2, ry * 2, { x: dx, y: dy });
 }

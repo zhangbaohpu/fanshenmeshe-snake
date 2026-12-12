@@ -65,6 +65,9 @@ const app = {
   teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
   inviteRoom: null,         // 分享卡片带来的房间号（query.room）
   inviteState: '',          // '' | 'joining' | 'retry' | 'failed' | 'pending' | 'joined'
+  padPressed: '',           // 刚按下的方向键 id（键帽高亮 90ms）
+  padPressedUntil: 0,
+  diagAlways: false,        // 联机诊断条常显（点左下角版本号切换）
   joinError: '',            // 进房后连接帧通道失败的原因（房间页显示 + 可重试）
   roundSettled: false,      // 本回合是否已结算（主循环兜底用，防重复结算）
   openDataReady: false,
@@ -1172,7 +1175,14 @@ function handleTap(tx, ty) {
       roomStart(); break;
 
     case 'dirUp': case 'dirLeft': case 'dirRight': case 'dirDown':
+      // 按键反馈：点亮 90ms（立体键帽按下去的观感）
+      app.padPressed = a.id;
+      app.padPressedUntil = Date.now() + 90;
       onDirection(a.data.x, a.data.y); break;
+    case 'diagToggle':
+      app.diagAlways = !app.diagAlways;
+      toast(app.diagAlways ? '诊断条：常显' : '诊断条：仅异常时显示');
+      break;
     case 'pause': case 'resume': togglePause(); break;
     case 'restart': restart(); break;
 
@@ -2182,6 +2192,8 @@ function render() {
   if (CFG.VERSION) {
     D.mono('v' + CFG.VERSION, 8, D.LOGICAL_H - 6,
       { size: 7, color: 'rgba(124,138,165,.45)' });
+    // 点左下角版本号：切换「诊断条常显」（默认只在异常时自动出现）
+    if (app.netMode) D.hit('diagToggle', 0, D.LOGICAL_H - 18, 120, 20);
   }
   drawToast();
 }

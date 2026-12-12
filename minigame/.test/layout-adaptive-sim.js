@@ -159,15 +159,39 @@ console.log('\n[4] 暂停 / 重置与「↑」保持水平');
   ok(pause.x + pause.w <= up.x && restart.x >= up.x + up.w, '左右按钮不与方向键重叠');
 }
 
-console.log('\n[5] 源码层面：布局常量不再是写死的棋盘尺寸');
+console.log('\n[5] 棋盘框与按钮「两边对齐」+ 方向键再放大 + 立体感');
 {
+  const { hits, D } = gameHits(430, 932, 100);
+  const W = D.LOGICAL_W;
+  const up = hits.find((h) => h.id === 'dirUp');
+  const dn = hits.find((h) => h.id === 'dirDown');
+  const lf = hits.find((h) => h.id === 'dirLeft');
+  const rt = hits.find((h) => h.id === 'dirRight');
+  const pause = hits.find((h) => h.id === 'pause');
+  const restart = hits.find((h) => h.id === 'restart');
+  // 内容列：20 .. W-20（= 370），棋盘框 / 方向盘 / 暂停重置 共用
+  ok(Math.abs(lf.x - 20) < 0.01 && Math.abs(rt.x + rt.w - (W - 20)) < 0.01,
+    '中间一行方向键左右贴住内容两边（' + Math.round(lf.x) + ' / ' + Math.round(rt.x + rt.w) + '）');
+  ok(Math.abs(pause.x - 20) < 0.01 && Math.abs(restart.x + restart.w - (W - 20)) < 0.01,
+    '暂停/重置也贴住同两条边（与棋盘框对齐）');
+  ok(lf.w >= 120 && lf.h >= 56, '左右键明显更大：' + Math.round(lf.w) + '×' + Math.round(lf.h));
+  ok(up.w >= 56 && up.h >= 66, '上下键明显更大：' + Math.round(up.w) + '×' + Math.round(up.h));
+  ok(Math.abs((dn.y + dn.h / 2) - (up.y + up.h / 2)) > 60, '↓ 在独立一行（不与↑重叠）');
+  ok(up.x + up.w <= lf.x + lf.w + 1 && up.x >= lf.x + lf.w - 1 || (up.x > lf.x + lf.w && up.x + up.w < rt.x),
+    '↑ 落在中间列、夹在左右键之间');
+
   const fs = require('fs');
   const sg = fs.readFileSync(path.join(ROOT, 'js/ui/screensGame.js'), 'utf8');
-  ok(/size: boardSize/.test(sg) && /H - boardTop - padTotalH/.test(sg),
-    '棋盘尺寸由剩余高度算出，并传给 drawBoard');
-  ok(!/const boardY = app\.netMode \? 160 : 122/.test(sg), '旧的写死 boardY 已移除');
-  ok(/c\.ellipse\(/.test(sg), '方向键用 ellipse 绘制');
-  ok(/upCY - 19/.test(sg), '暂停/重置按 ↑ 的中心对齐');
+  ok(/const contentX = 20/.test(sg) && /const contentW = W - 40/.test(sg),
+    '内容列常量（20 / W-40）统一驱动棋盘与按钮');
+  ok(/size: boardSize/.test(sg) && /Math\.min\(contentW, availH - padMinH\)/.test(sg),
+    '棋盘宽度优先取内容宽度（高度不够时才缩），并传给 drawBoard');
+  ok(/c\.ellipse\(/.test(sg) && /depth/.test(sg) && /Math\.PI \* 1\.12/.test(sg),
+    '方向键用椭圆绘制，并带厚度层 / 顶部高光弧（立体感）');
+  ok(/pressed/.test(sg) && /app\.padPressed/.test(sg),
+    '按下时有键帽下压+提亮反馈');
+  ok(/function needDiag/.test(sg) && /diagOn/.test(sg),
+    '诊断条只在异常时显示（正常游玩不占空间）');
 }
 
 console.log('\n[layout-adaptive-sim] ' + (fail ? ('失败 ' + fail + ' 项 / 通过 ' + pass + ' 项') : ('全部通过，共 ' + pass + ' 项')));
