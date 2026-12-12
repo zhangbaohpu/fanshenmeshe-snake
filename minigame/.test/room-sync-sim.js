@@ -280,6 +280,12 @@ const roomFn = sandbox.exports.main;
   ok(/function parseRoomQuery/.test(main) && /getLaunchOptionsSync/.test(main) &&
      /wx\.onShow/.test(main),
     '启动 / 热启动都会解析分享参数（冷启动 + 后台点卡片）');
+  ok(/function readLaunchRoomCode/.test(main) && /function registerShowInvite/.test(main),
+    '分享参数在启动早期读取（不被帧同步登录的慢等待拖掉）');
+  ok(/\(\?:\^\|\[\?&\]\)room=/.test(main), '兼容 query 是字符串形式（部分平台会整串丢过来）');
+  ok(/function autoJoinInvite/.test(main) && /attempt < 2/.test(main),
+    '邀请自动加入会重试一次（真机云函数偶发抖动）');
+  ok(/app\.inviteState/.test(screens), '大厅显示邀请加入状态（截图可定位卡在哪一步）');
   ok(/function inviteToRoom/.test(main) && /joinRoom\(\)/.test(main),
     '收到邀请后切到双人大厅、填好房号并自动加入');
   ok(/CFG\.ROOM\.codeLength/.test(main) && /CFG\.ROOM\.chars\.indexOf/.test(main),

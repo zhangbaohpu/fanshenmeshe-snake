@@ -208,6 +208,17 @@ function renderLobby(app) {
     D.hit('roomInput', 20, 458, 200, 44);
     D.button('joinRoom', '加入房间', 230, 458, 140, 44, { magenta: true, size: 12 });
     D.mono('两台手机分别创建与加入房间', 20, 528, { size: 9, color: 'rgba(124,138,165,.7)' });
+    // 分享邀请的加入状态：截图就能看出「邀请码是否解析到 / 卡在哪一步」
+    if (app.inviteRoom) {
+      const st = app.inviteState || '';
+      let txt = '邀请码 ' + app.inviteRoom;
+      let col = C.muted;
+      if (st === 'joining') { txt = '正在加入好友房间 ' + app.inviteRoom + '…'; col = C.cyan; }
+      else if (st === 'retry') { txt = '加入 ' + app.inviteRoom + ' 失败，正在重试…'; col = C.amber; }
+      else if (st === 'failed') { txt = '加入 ' + app.inviteRoom + ' 失败，请手动点「加入房间」'; col = C.magenta; }
+      else if (st === 'pending') { txt = '邀请码 ' + app.inviteRoom + '（本局结束后可加入）'; col = C.amber; }
+      D.mono(txt, 20, 552, { size: 9, color: col });
+    }
   } else {
     // 难度选择（简单 / 困难）
     const dy = 330;

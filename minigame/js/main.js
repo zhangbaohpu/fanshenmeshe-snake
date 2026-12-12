@@ -64,6 +64,7 @@ const app = {
   cloudLastSyncError: '',
   teamRankReport: null,     // 组队榜上报结果 {ok, counted, error}，结算页展示用
   inviteRoom: null,         // 分享卡片带来的房间号（query.room）
+  inviteState: '',          // '' | 'joining' | 'retry' | 'failed' | 'pending' | 'joined'
   roundSettled: false,      // 本回合是否已结算（主循环兜底用，防重复结算）
   openDataReady: false,
   lockstep: null,          // 当前生效的联机传输实例（帧同步或云端定帧中转，接口一致）
@@ -181,12 +182,16 @@ async function start() {
     console.warn('[main] 云开发不可用，使用本地存档', e);
   }
 
+  // 分享邀请：先读分享参数（启动早期读，避免被帧同步登录的慢等待拖掉），
+  // 等传输层就绪后再真正处理加入。
+  const inviteCode = readLaunchRoomCode();
+  registerShowInvite();
+
   // 帧同步服务：登录后即可建/加帧同步房间（双人联机唯一通道）。
   await initLockstep();
 
-  // 分享邀请：开启转发菜单 + 处理「从分享卡片进来」的房间号
   enableShare();
-  handleLaunchInvite();
+  if (inviteCode) inviteToRoom(inviteCode, 'launch');
 
   lastTs = 0;
   requestAnimationFrame(loop);
@@ -205,10 +210,18 @@ function enableShare() {
 /**
  * 解析分享卡片带进来的房间号（query.room=ABCDE）。
  * 只接受长度正确、字符集内的码，避免脏参数把玩家导到一个不存在的房间。
+ * 兼容 query 是对象（正常）或字符串（个别平台/调试器会把整串丢过来）两种情况。
  */
 function parseRoomQuery(q) {
   if (!q) return '';
-  const raw = String(q.room || q.roomCode || q.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let raw = '';
+  if (typeof q === 'string') {
+    const m = /(?:^|[?&])room=([A-Za-z0-9]+)/.exec(q);
+    raw = m ? m[1] : '';
+  } else if (typeof q === 'object') {
+    raw = String(q.room || q.roomCode || q.code || '');
+  }
+  raw = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (raw.length !== CFG.ROOM.codeLength) return '';
   for (let i = 0; i < raw.length; i++) {
     if (CFG.ROOM.chars.indexOf(raw.charAt(i)) < 0) return '';
@@ -216,9 +229,21 @@ function parseRoomQuery(q) {
   return raw;
 }
 
-/** 启动/热启动时读取分享参数并进入房间流程 */
-function handleLaunchInvite() {
-  if (typeof wx === 'undefined') return;
+/** 云函数 room 的业务错误码 -> 用户可读提示（分享邀请进房失败时尤其重要） */
+function roomErrorText(raw) {
+  const e = String(raw || '');
+  if (e === 'room_not_found') return '房间不存在或已关闭（请让房主重新建房）';
+  if (e === 'room_full') return '房间已满（双人局只能两人）';
+  if (e === 'cannot_join_own_room') return '这是你自己创建的房间，请用另一台设备/账号加入';
+  if (e === 'bad_code') return '房间号格式不正确';
+  if (e === 'need_two_players') return '房间里还没有队友';
+  if (e === 'not_member') return '你不在这个房间里';
+  return e || '未知原因';
+}
+
+/** 冷启动读一次分享房间号（在 start() 早期调用，不受帧同步登录耗时影响） */
+function readLaunchRoomCode() {
+  if (typeof wx === 'undefined') return '';
   let code = '';
   try {
     if (typeof wx.getLaunchOptionsSync === 'function') {
@@ -232,15 +257,18 @@ function handleLaunchInvite() {
       }
     } catch (e) {}
   }
-  if (code) { inviteToRoom(code, 'launch'); return; }
-  // 小游戏可能一直在后台：点分享卡片再次进入时走 onShow
+  if (code) console.log('[main] 启动参数带房间号 ' + code);
+  return code;
+}
+
+/** 小游戏在后台时点分享卡片：走 onShow 再解析一次 */
+function registerShowInvite() {
+  if (typeof wx === 'undefined' || typeof wx.onShow !== 'function') return;
   try {
-    if (typeof wx.onShow === 'function') {
-      wx.onShow((res) => {
-        const c = parseRoomQuery(res && res.query);
-        if (c) inviteToRoom(c, 'show');
-      });
-    }
+    wx.onShow((res) => {
+      const c = parseRoomQuery(res && res.query);
+      if (c) inviteToRoom(c, 'show');
+    });
   } catch (e) {}
 }
 
@@ -256,21 +284,41 @@ function inviteToRoom(code, from) {
   if (app.screen === 'game' && !app.netMode) {
     app.roomInput = code;
     app.inviteRoom = code;
+    app.inviteState = 'pending';
     toast('好友邀请：房间 ' + code + '（本局结束后可加入）');
     return;
   }
   app.mode = 'team';
   app.roomInput = code;
   app.inviteRoom = code;
+  app.inviteState = 'joining';
   if (app.screen !== 'lobby' && app.screen !== 'room') switchScreen('lobby');
   toast('好友邀请你加入房间 ' + code);
   console.log('[main] 收到房间邀请 room=' + code + ' from=' + from);
-  // 让大厅先渲染出新填的房号，再自动加入；失败会 toast，房号仍留在输入框里可重试
-  setTimeout(() => {
-    if (app.roomInput !== code) return;
-    if (app.roomCode) return;
-    joinRoom();
-  }, 600);
+  // 让大厅先渲染出新填的房号，再自动加入；失败自动重试一次（真机云函数偶发抖动）
+  setTimeout(() => { autoJoinInvite(code); }, 500);
+}
+
+/** 邀请自动加入：最多尝试 2 次，状态写进 app.inviteState 供大厅显示 */
+async function autoJoinInvite(code) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (app.roomCode) { app.inviteState = 'joined'; return; }
+    if (app.roomInput !== code) { app.inviteState = ''; return; } // 用户改了房号，交给手动
+    if (attempt > 0) {
+      app.inviteState = 'retry';
+      await new Promise((r) => setTimeout(r, 900));
+      if (app.roomCode || app.roomInput !== code) return;
+    }
+    try {
+      await joinRoom();
+    } catch (e) {
+      console.warn('[main] 邀请加入异常', e);
+    }
+    if (app.roomCode) { app.inviteState = 'joined'; return; }
+  }
+  app.inviteState = 'failed';
+  console.warn('[main] 邀请自动加入失败 room=' + code);
+  toast('邀请加入失败，请手动点「加入房间」重试');
 }
 
 /**
@@ -1277,7 +1325,9 @@ async function joinRoom() {
     const forceCloud = app.transport === 'cloud';
     const res = await app.cloud.joinRoom(code, myDisplayProfile() || {}, plat, forceCloud);
     if (!res || !res.ok) {
-      toast('加入失败：' + ((res && res.error) || '房间不存在'));
+      const err = String((res && res.error) || 'room_not_found');
+      toast('加入失败：' + roomErrorText(err));
+      console.warn('[main] joinRoom 失败', code, err, res);
       return;
     }
     // 通道必须两端一致：房主判定过云端（transportForced）或任一方是鸿蒙 => 整房云端。
@@ -1580,6 +1630,7 @@ function leaveRoom() {
   if (app.cloud && app.myRole) app.cloud.leaveRoom().catch(() => {});
   app.myRole = null; app.peerId = null; app.roomCode = null;
   app.mySeat = 0; app.hostClientId = 0;
+  app.inviteRoom = null; app.inviteState = '';
   app.myReady = false; app.allReady = false; app.memberReady = [false, false];
   app.netMode = false;
 }
